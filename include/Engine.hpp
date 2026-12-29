@@ -112,7 +112,7 @@ public:
     const std::vector<Mat4>& palette(unsigned skin) const; // engine space
 };
 Image loadImage(const Path& file);
-Mesh loadMesh(const Path& file);
+Mesh loadMesh(const Path& file, const Path& gameRoot = {});
 
 struct Entity {
     Id id = 0;

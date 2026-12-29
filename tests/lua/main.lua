@@ -69,6 +69,7 @@ return {
         else
             assert(nestedTimerFired and contactSeen)
             assert(Animation.finished(actor))
+            assert(math.abs(Animation.bonePosition(actor, 'Spine').x - 4) < 0.001)
             Animation.play(actor, 'Move', {loop = false})
             assert(Animation.finished(actor), 'same clip restarted without restart=true')
             Animation.play(actor, 'Move', {loop = false, speed = 120, restart = true})
@@ -85,6 +86,7 @@ return {
 
     OnDraw = function()
         assert(not Animation.finished(actor), 'paused animation advanced')
+        assert(math.abs(Animation.bonePosition(actor, 'Spine').x) < 0.001)
         UI.text('lua test', 10, 20, 2, {1, 1, 1, 1})
         UI.rect(2, 3, 4, 5, {1, 0, 0})
     end,

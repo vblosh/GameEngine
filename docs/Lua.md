@@ -53,7 +53,7 @@ Fields for `World.spawn` are `name`, `tag`, `position`, `size`, `velocity`, `rot
 
 ## Skeletal animation
 
-Start a clip when spawning a skinned model with `animation = {clip = 'Idle', loop = true, speed = 1}`. Only `clip` is required. Clip and bone names match the asset and are case-sensitive. Playback speed is a multiplier, and fade lengths are in seconds. Animations advance with the simulation in both headless and rendered sessions.
+Start a clip when spawning a skinned model with `animation = {clip = 'Idle', loop = true, speed = 1}`. Only `clip` is required. Clip and bone names match the asset and are case-sensitive. Playback speed is a nonnegative multiplier, and fade lengths are nonnegative and measured in seconds. Animations advance with the simulation in both headless and rendered sessions.
 
 | Function | Behavior |
 | --- | --- |
@@ -61,7 +61,7 @@ Start a clip when spawning a skinned model with `animation = {clip = 'Idle', loo
 | `Animation.play(id, clip[, options])` | Plays the base clip. Options default to `{loop = true, fade = 0, speed = 1, restart = false}`. Playing the same clip preserves its time unless `restart = true`. |
 | `Animation.stop(id)` | Stops playback and restores the bind pose. |
 | `Animation.pause(id, paused)` | Pauses or resumes playback using a boolean. |
-| `Animation.setSpeed(id, speed)` | Changes the base clip's playback speed. |
+| `Animation.setSpeed(id, speed)` | Changes the base clip's playback speed. An overlay plays at its authored speed even when the base speed is zero. |
 | `Animation.current(id)` | Returns the current base clip name, or `nil`. |
 | `Animation.finished(id)` | Returns whether the current non-looping base clip reached its end. |
 | `Animation.overlay(id, clip[, options])` | Plays a one-shot clip on the `root` bone and its descendants. Options default to `{root = 'Spine', fade = 0.05}`. |

@@ -82,8 +82,9 @@ class Soldier:
                 positions.append(points[i])
                 directions.append(normal if normals is None else normals[i])
                 influence = [(bone, 1.0)] if isinstance(bone, str) else bone(points[i])
-                joints.append(tuple((([self.bones[name] - 1 for name, _ in influence]) + [0]*4)[:4]))
-                weights.append(tuple((([weight for _, weight in influence]) + [0.0]*4)[:4]))
+                padding = 4 - len(influence)
+                joints.append(tuple(self.bones[name] - 1 for name, _ in influence) + (0,)*padding)
+                weights.append(tuple(weight for _, weight in influence) + (0.0,)*padding)
             for corner in range(1, len(face) - 1):
                 indices.extend((origin, origin + corner, origin + corner + 1))
 

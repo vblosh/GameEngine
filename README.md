@@ -10,7 +10,7 @@ In the Windows player package, double-click **GameEngine.exe** for Relay Arena. 
 .\GameEngine.exe --game games/Sandbox
 ```
 
-See [the two games and their controls](docs/Games.md).
+See [the two games and their controls](docs/Games.md). Arena's opponents use a skinned soldier with 17 clips. See [animated characters](docs/Animation.md) to use the rig or bring your own.
 
 ## Create a game
 
@@ -82,6 +82,6 @@ Run `python tools/package.py` after testing the Release build to create the sour
 
 ## Implementation boundaries
 
-The C++20 host owns scene loading, the fixed-step simulation, audio and rendering. Lua owns game rules and AI. Use static glTF 2.0 or GLB triangle meshes with base-color textures, PNG or JPEG images and PCM WAV sound effects. Entity size scales imported geometry. The renderer uses directional fill and up to 32 point lights. It does not implement full PBR materials, skeletal animation or compressed mesh extensions. Collision uses swept, axis-aligned boxes including for imported meshes. Navigation uses authored waypoint edges. This version targets offline games and has no visual editor or network session layer.
+The C++20 host owns scene loading, the fixed-step simulation, skeletal playback, audio and rendering. Lua owns game rules and AI. Use static or skinned glTF 2.0 or GLB triangle meshes with base-color textures, PNG or JPEG images and PCM WAV sound effects. Entity size scales imported geometry. The renderer uses directional fill and up to 32 point lights. It does not implement full PBR materials or compressed mesh extensions. Collision uses swept, axis-aligned boxes including for imported meshes. Navigation uses authored waypoint edges. This version targets offline games and has no visual editor or network session layer.
 
 See [source and distribution notices](THIRD_PARTY.md).
