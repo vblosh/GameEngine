@@ -9,7 +9,7 @@ std::shared_ptr<const Mesh> MeshCache::get(const std::string& path) {
     const auto within = file.lexically_relative(root);
     if (relative.has_root_path() || within.empty() || *within.begin() == "..")
         throw std::runtime_error("Mesh path is outside the game directory: " + path);
-    auto asset = std::make_shared<const Mesh>(loadMesh(file));
+    auto asset = std::make_shared<const Mesh>(loadMesh(file, root));
     assets.emplace(path, asset);
     return asset;
 }

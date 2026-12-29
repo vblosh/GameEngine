@@ -27,6 +27,12 @@ with tempfile.TemporaryDirectory(prefix="Animated portable ") as temp:
 
     shutil.copyfile(source / "tests/assets/triangle.glb", root / "outside.glb")
     run(dict(mesh="../outside.glb", animation=dict(clip="Idle")), "", "outside the game directory")
+    (game / "external.gltf").write_text(json.dumps({
+        "asset": {"version": "2.0"},
+        "buffers": [{"uri": "../outside.glb", "byteLength": (root / "outside.glb").stat().st_size}],
+        "meshes": [],
+    }))
+    run(dict(mesh="external.gltf"), "", "outside the game directory")
     shutil.copyfile(source / "games/Arena/models/soldier.glb", game / "soldier.glb")
     run(dict(name="actor", mesh="soldier.glb", animation=dict(clip="Run")), """
 local a, b, tick, start

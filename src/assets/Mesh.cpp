@@ -109,7 +109,7 @@ Bytes base64Decode(std::string_view text) {
     return result;
 }
 
-Bytes readUri(const Path& folder, std::string_view uri) {
+Bytes readUri(const Path& folder, const Path& root, std::string_view uri) {
     if (uri.starts_with("data:")) {
         const auto separator = uri.find(',');
         require(separator != std::string_view::npos, "Malformed glTF data URI");
@@ -123,7 +123,10 @@ Bytes readUri(const Path& folder, std::string_view uri) {
             "Expected a local glTF file URI");
     const Path path(std::u8string(name.begin(), name.end()));
     require(!path.has_root_path(), "Expected a relative glTF file URI");
-    return readFile(folder / path);
+    const auto file = std::filesystem::weakly_canonical(folder / path);
+    const auto relative = file.lexically_relative(root);
+    require(!relative.empty() && *relative.begin() != "..", "glTF URI is outside the game directory");
+    return readFile(file);
 }
 
 struct Document {
@@ -314,9 +317,11 @@ struct Accessor {
 class Importer {
     const Json& json;
     Path folder;
+    Path gameRoot;
     std::vector<Bytes> buffers;
     std::map<size_t, std::shared_ptr<Image>> images;
     std::map<size_t, int> skinIndices;
+    std::vector<bool> mirroredSkins;
     Mesh mesh;
 
     const Json& get(const char* table, size_t index) const {
@@ -423,6 +428,13 @@ class Importer {
         }
     }
 
+    std::vector<int> ancestry(int node) const {
+        std::vector<int> ancestors;
+        for (; node >= 0; node = mesh.nodes[node].parent) ancestors.push_back(node);
+        std::reverse(ancestors.begin(), ancestors.end());
+        return ancestors;
+    }
+
     int loadSkin(size_t index) {
         const auto existing = skinIndices.find(index);
         if (existing != skinIndices.end()) return existing->second;
@@ -441,18 +453,24 @@ class Importer {
             skin.joints.push_back(static_cast<unsigned>(node));
         }
 
-        int root = static_cast<int>(skin.joints.front());
+        auto common = ancestry(static_cast<int>(skin.joints.front()));
+        for (auto joint : skin.joints) {
+            const auto ancestors = ancestry(static_cast<int>(joint));
+            const auto firstDifference = std::mismatch(common.begin(), common.end(), ancestors.begin(), ancestors.end());
+            common.erase(firstDifference.first, common.end());
+        }
+        require(!common.empty(), "glTF skin joints do not share a skeleton root");
         if (definition.contains("skeleton")) {
             const auto skeleton = number(definition.at("skeleton"));
             require(skeleton < mesh.nodes.size(), "glTF skin references an invalid skeleton node");
-            root = static_cast<int>(skeleton);
-        } else {
-            while (mesh.nodes[root].parent >= 0) root = mesh.nodes[root].parent;
+            const auto root = std::find(common.begin(), common.end(), static_cast<int>(skeleton));
+            require(root != common.end(), "glTF skeleton node is not an ancestor of all joints");
+            common.erase(root + 1, common.end());
         }
-        for (auto joint : skin.joints) {
-            auto node = static_cast<int>(joint);
-            while (node >= 0 && node != root) node = mesh.nodes[node].parent;
-            require(node == root, "glTF skin joints do not share a skeleton root");
+        int winding = 1;
+        for (auto ancestor : common) {
+            const auto det = getTransform(get("nodes", ancestor)).determinant();
+            winding *= (det > 0) - (det < 0);
         }
 
         skin.inverseBind.resize(skin.joints.size(), identity4);
@@ -469,6 +487,7 @@ class Importer {
         require(mesh.skins.size() < std::numeric_limits<int>::max(), "Too many glTF skins");
         const auto skinIndex = static_cast<int>(mesh.skins.size());
         skinIndices.emplace(index, skinIndex);
+        mirroredSkins.push_back(winding < 0);
         mesh.skins.push_back(std::move(skin));
         return skinIndex;
     }
@@ -568,7 +587,7 @@ class Importer {
 
         const auto& image = get("images", source);
         auto decoded = image.contains("uri")
-            ? assets::decodeImage(readUri(folder, image.at("uri").get<std::string>()))
+            ? assets::decodeImage(readUri(folder, gameRoot, image.at("uri").get<std::string>()))
             : assets::decodeImage(data(view(number(image.at("bufferView")))));
         return images.emplace(source, std::make_shared<Image>(std::move(decoded))).first->second;
     }
@@ -673,6 +692,7 @@ class Importer {
         primitive.indices.reserve(count);
         // The glTF-to-engine axis mapping reflects, unless the node already does.
         const bool reverse = world.determinant() >= 0;
+        const bool mirroredSkin = skin >= 0 && mirroredSkins[skin];
         std::vector<bool> normalAssigned(normals ? 0 : positions.count);
         const auto withFlatNormal = [&](uint32_t index, Vec normal) {
             auto vertex = primitive.vertices[index];
@@ -706,6 +726,8 @@ class Importer {
                 b = withFlatNormal(b, normal);
                 c = withFlatNormal(c, normal);
             }
+            // Correct culling for a reflected skeleton after generating bind-space normals.
+            if (mirroredSkin) std::swap(b, c);
             primitive.indices.insert(primitive.indices.end(), {a, b, c});
         }
         mesh.primitives.push_back(std::move(primitive));
@@ -717,12 +739,11 @@ class Importer {
         for (const auto& primitive : primitives) addPrimitive(primitive, world, skin);
     }
 
-    void addScene(const Json& scene) {
+    void addScene(const Json& nodes) {
         struct PendingNode {
             size_t index;
             Transform parent;
         };
-        const auto& nodes = scene.value("nodes", Json::array());
         require(nodes.is_array(), "Expected an array of glTF scene roots");
         std::vector<PendingNode> pending;
         for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) pending.push_back({number(*it), {}});
@@ -759,7 +780,8 @@ class Importer {
     }
 
 public:
-    Importer(const Document& document, Path folder) : json(document.json), folder(std::move(folder)) {
+    Importer(const Document& document, Path folder, Path root)
+        : json(document.json), folder(std::move(folder)), gameRoot(std::move(root)) {
         const auto& asset = json.at("asset");
         require(asset.at("version").get<std::string>().starts_with("2.") &&
                 asset.value("minVersion", std::string("2.0")) == "2.0", "Unsupported glTF asset version");
@@ -773,7 +795,7 @@ public:
         for (const auto& definition : definitions) {
             const auto length = number(definition.at("byteLength"));
             if (definition.contains("uri")) {
-                auto bytes = readUri(this->folder, definition.at("uri").get<std::string>());
+                auto bytes = readUri(this->folder, gameRoot, definition.at("uri").get<std::string>());
                 require(bytes.size() >= length, "Truncated glTF buffer");
                 bytes.resize(length);
                 buffers.push_back(std::move(bytes));
@@ -788,11 +810,24 @@ public:
 
     Mesh load() {
         if (json.contains("scenes")) {
-            addScene(get("scenes", number(json, "scene", 0)));
+            const auto& scene = get("scenes", number(json, "scene", 0));
+            addScene(scene.value("nodes", Json::array()));
         } else {
-            const auto& meshes = json.at("meshes");
-            require(meshes.is_array(), "Expected an array of glTF meshes");
-            for (const auto& item : meshes) addMesh(item, {});
+            const auto nodes = json.find("nodes");
+            const bool hasSkinNodes = nodes != json.end() && nodes->is_array() &&
+                std::any_of(nodes->begin(), nodes->end(), [](const auto& node) { return node.contains("skin"); });
+            if (hasSkinNodes) {
+                loadNodes();
+                auto roots = Json::array();
+                for (size_t i = 0; i < mesh.nodes.size(); ++i) {
+                    if (mesh.nodes[i].parent == -1) roots.push_back(i);
+                }
+                addScene(roots);
+            } else {
+                const auto& meshes = json.at("meshes");
+                require(meshes.is_array(), "Expected an array of glTF meshes");
+                for (const auto& item : meshes) addMesh(item, {});
+            }
         }
         require(!mesh.primitives.empty(), "glTF has no triangle primitives");
         return std::move(mesh);
@@ -800,11 +835,12 @@ public:
 };
 }
 
-Mesh loadMesh(const Path& file) {
+Mesh loadMesh(const Path& file, const Path& gameRoot) {
     try {
         const auto bytes = readFile(file);
         const auto document = readDocument(bytes);
-        return Importer(document, file.parent_path()).load();
+        const auto folder = std::filesystem::canonical(file).parent_path();
+        return Importer(document, folder, gameRoot.empty() ? folder : std::filesystem::canonical(gameRoot)).load();
     } catch (const std::exception& error) {
         throw std::runtime_error(file.string() + ": " + error.what());
     }

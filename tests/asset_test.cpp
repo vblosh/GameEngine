@@ -202,6 +202,20 @@ void checkSkin() {
     require(mirrored.load(file.path).primitives.at(0).indices.at(1) == 1,
             "scene-less skin mirrors at its lowest common ancestor");
 
+    auto large = defaults;
+    auto& nodes = large.document["nodes"];
+    auto& joints = large.document["skins"][0]["joints"];
+    const auto addJoint = [&] {
+        const auto index = nodes.size();
+        nodes[0]["children"].push_back(index);
+        nodes.push_back(Json::object());
+        joints.push_back(index);
+    };
+    while (joints.size() < 128) addJoint();
+    require(large.load(file.path).skins.at(0).joints.size() == 128, "loads a 128-joint skin");
+    addJoint();
+    requireError([&] { large.load(file.path); }, "accepted a 129-joint skin");
+
     auto invalid = fixture;
     invalid.document["meshes"][0]["primitives"][0]["attributes"].erase("WEIGHTS_0");
     requireError([&] { invalid.load(file.path); }, "accepted skin without weights");
@@ -223,6 +237,10 @@ void checkSkin() {
     invalid = fixture;
     invalid.document["animations"][0]["samplers"][0]["interpolation"] = "CUBICSPLINE";
     requireError([&] { invalid.load(file.path); }, "accepted cubic track without tangents");
+    invalid = fixture;
+    const auto timeOffset = invalid.document["bufferViews"][4]["byteOffset"].get<size_t>();
+    invalid.binary.at(timeOffset + 7) = 0;
+    requireError([&] { invalid.load(file.path); }, "accepted duplicate animation timestamps");
     invalid = fixture;
     const auto animation = invalid.document["animations"][0];
     invalid.document["animations"].push_back(animation);
