@@ -116,7 +116,7 @@ float4 psMain(Fragment fragment) : SV_Target {
     }
     float3 rgb = saturate(base.rgb * irradiance);
     float distanceFromCamera = length(fragment.worldPosition - camera.xyz);
-    float haze = 0.60 * smoothstep(25.0, 85.0, distanceFromCamera);
+    float haze = camera.w * smoothstep(25.0, 85.0, distanceFromCamera);
     return float4(lerp(rgb, background.rgb, haze), saturate(base.a));
 }
 )";
@@ -131,7 +131,7 @@ struct SceneLight {
 struct SceneConstants {
     XMFLOAT4X4 viewProjection;
     Vec camera;
-    float cameraPadding = 0;
+    float haze = 0;
     Color background;
     unsigned lightCount = 0;
     float lightPadding[3]{};
@@ -199,6 +199,28 @@ Vec forward(float yaw, float pitch) {
     return {std::cos(pitch) * std::cos(yaw), std::cos(pitch) * std::sin(yaw), std::sin(pitch)};
 }
 
+struct ViewBasis {
+    Vec forward, right, up;
+    float breadth;
+    bool orthographic;
+};
+
+ViewBasis viewBasis(const View& view) {
+    const auto& camera = view.camera;
+    Vec direction = camera.pitch == 90 || camera.pitch == -90
+        ? Vec{0, 0, std::copysign(1.0f, camera.pitch)}
+        : forward(radians(camera.yaw), radians(camera.pitch)).normalized();
+    auto right = view.up.normalized().cross(direction).normalized();
+    if (right.length() == 0) {
+        const Vec reference = std::abs(direction.z) > 0.9f ? Vec{1, 0, 0} : Vec{0, 0, 1};
+        right = reference.cross(direction).normalized();
+    }
+    const bool orthographic = view.orthoWidth > 0;
+    const auto breadth = orthographic ? view.orthoWidth
+        : 2 * std::tan(radians(std::clamp(camera.fov, 20.0f, 150.0f)) * 0.5f);
+    return {direction, right, direction.cross(right), breadth, orthographic};
+}
+
 XMMATRIX rotation(Vec angles) {
     using namespace DirectX;
     return XMMatrixRotationX(radians(angles.z)) *
@@ -206,21 +228,24 @@ XMMATRIX rotation(Vec angles) {
            XMMatrixRotationZ(radians(angles.y));
 }
 
-SceneConstants makeScene(const World& world, float aspect) {
+SceneConstants makeScene(const World& world, const Camera& camera, const ViewBasis& basis,
+                         float aspect, bool editor) {
     using namespace DirectX;
-    const auto& camera = world.camera;
-    const float yaw = radians(camera.yaw);
-    const float pitch = radians(std::clamp(camera.pitch, -89.9f, 89.9f));
-    const Vec facing = forward(yaw, pitch);
-    const auto view = XMMatrixLookToLH(XMVectorSet(camera.position.x, camera.position.y, camera.position.z, 1),
-                                      XMVectorSet(facing.x, facing.y, facing.z, 0),
-                                      XMVectorSet(0, 0, 1, 0));
-    const float horizontal = radians(std::clamp(camera.fov, 20.0f, 150.0f));
-    const float vertical = 2.0f * std::atan(std::tan(horizontal * 0.5f) / aspect);
-    const auto projection = XMMatrixPerspectiveFovLH(vertical, aspect, 0.035f, 600.0f);
+    const auto& [forward, right, up, breadth, orthographic] = basis;
+    const auto view = XMMatrixSet(
+        right.x, up.x, forward.x, 0,
+        right.y, up.y, forward.y, 0,
+        right.z, up.z, forward.z, 0,
+        -right.dot(camera.position), -up.dot(camera.position), -forward.dot(camera.position), 1);
+    constexpr float nearPlane = 0.035f;
+    const float farPlane = editor ? 10000.0f : 600.0f;
+    const auto projection = orthographic
+        ? XMMatrixOrthographicLH(breadth, breadth / aspect, nearPlane, farPlane)
+        : XMMatrixPerspectiveLH(breadth * nearPlane, breadth * nearPlane / aspect, nearPlane, farPlane);
     SceneConstants scene{};
     XMStoreFloat4x4(&scene.viewProjection, view * projection);
     scene.camera = camera.position;
+    scene.haze = editor ? 0.0f : 0.60f;
     scene.background = world.background;
     for (const auto& light : world.lights) {
         if (light.radius <= 0 || light.intensity <= 0 || light.color.a <= 0) continue;
@@ -294,6 +319,23 @@ SkinConstants skinConstants(const std::vector<Mat4>& palette) {
 
 }
 
+Vec project(const View& view, Vec point, int width, int height) {
+    const auto basis = viewBasis(view);
+    const auto offset = point - view.camera.position;
+    const auto depth = offset.dot(basis.forward);
+    const auto scale = width / (basis.breadth * (basis.orthographic ? 1 : depth));
+    return {width * 0.5f + offset.dot(basis.right) * scale,
+            height * 0.5f - offset.dot(basis.up) * scale, depth};
+}
+
+Vec unproject(const View& view, Vec pixelDepth, int width, int height) {
+    const auto basis = viewBasis(view);
+    const auto scale = basis.breadth * (basis.orthographic ? 1 : pixelDepth.z) / width;
+    return view.camera.position + basis.forward * pixelDepth.z
+        + basis.right * ((pixelDepth.x - width * 0.5f) * scale)
+        + basis.up * ((height * 0.5f - pixelDepth.y) * scale);
+}
+
 struct Renderer::Impl {
     D3D11RenderDevice surface;
     std::unique_ptr<Canvas2D> canvas;
@@ -307,11 +349,12 @@ struct Renderer::Impl {
     ComPtr<ID3D11DepthStencilState> writeDepth, readDepth;
     ComPtr<ID3D11RasterizerState> raster, mirroredRaster;
     ComPtr<ID3D11BlendState> blend;
-    Texture white;
+    Texture white, missingAsset;
     Geometry cube;
     std::unordered_map<std::string, Texture> textures;
     std::unordered_map<std::string, std::vector<Geometry>> meshes;
     std::vector<Job> opaque, transparent;
+    std::vector<std::string> warnings;
 
     void setup();
     Path assetPath(const std::string& path) const;
@@ -319,8 +362,12 @@ struct Renderer::Impl {
     Geometry uploadGeometry(const Primitive& primitive);
     const Texture& texture(const std::string& path);
     const std::vector<Geometry>& mesh(const Entity& entity, MeshCache* assetCache);
-    void buildJobs(const World& world);
+    const Texture& frameTexture(const std::string& path, bool editor);
+    const std::vector<Geometry>* frameMesh(const Entity& entity, MeshCache* assetCache, bool editor);
+    void warn(const std::string& message);
+    void buildJobs(const World& world, const Camera& camera, Vec viewDirection, bool editor);
     void drawJobs(const std::vector<Job>& jobs);
+    void drawFrame(const World& world, const View& view, const std::vector<Draw>& ui, bool editor);
 };
 
 Path Renderer::Impl::assetPath(const std::string& path) const {
@@ -386,7 +433,7 @@ const std::vector<Geometry>& Renderer::Impl::mesh(const Entity& entity, MeshCach
     if (const auto found = meshes.find(entity.mesh); found != meshes.end()) return found->second;
     std::shared_ptr<const Mesh> asset;
     if (!entity.animator) {
-        asset = assetCache ? assetCache->get(entity.mesh) : std::make_shared<Mesh>(loadMesh(assetPath(entity.mesh)));
+        asset = assetCache ? assetCache->get(entity.mesh) : std::make_shared<Mesh>(loadMesh(assetPath(entity.mesh), root));
     }
     const Mesh& source = entity.animator ? entity.animator->mesh() : *asset;
     std::vector<Geometry> geometry;
@@ -396,6 +443,34 @@ const std::vector<Geometry>& Renderer::Impl::mesh(const Entity& entity, MeshCach
         }
     }
     return meshes.emplace(entity.mesh, std::move(geometry)).first->second;
+}
+
+const Texture& Renderer::Impl::frameTexture(const std::string& path, bool editor) {
+    if (!editor) return texture(path);
+    try {
+        return texture(path);
+    } catch (const std::exception& error) {
+        warn("Texture " + path + ": " + error.what());
+        return missingAsset;
+    }
+}
+
+const std::vector<Geometry>* Renderer::Impl::frameMesh(const Entity& entity, MeshCache* cache, bool editor) {
+    if (!editor) return &mesh(entity, cache);
+    try {
+        const auto& geometry = mesh(entity, cache);
+        if (!geometry.empty()) return &geometry;
+        throw std::runtime_error("No renderable geometry");
+    } catch (const std::exception& error) {
+        warn("Mesh " + entity.mesh + ": " + error.what());
+        return nullptr;
+    }
+}
+
+void Renderer::Impl::warn(const std::string& message) {
+    if (std::find(warnings.begin(), warnings.end(), message) == warnings.end()) {
+        warnings.push_back(message);
+    }
 }
 
 void Renderer::Impl::setup() {
@@ -451,19 +526,23 @@ void Renderer::Impl::setup() {
     check(device->CreateSamplerState(&filter, sampler.GetAddressOf()), "Create scene texture sampler");
     constexpr unsigned char rgba[]{255, 255, 255, 255};
     white.view = createTexture(device, surface.context(), 1, 1, rgba, false);
+    constexpr unsigned char pink = 255, dark = 60;
+    constexpr unsigned char checker[]{
+        pink, 0, pink, 255, dark, 0, dark, 255,
+        dark, 0, dark, 255, pink, 0, pink, 255};
+    missingAsset.view = createTexture(device, surface.context(), 2, 2, checker, false);
     cube = uploadGeometry(box());
     canvas = std::make_unique<Canvas2D>(surface);
 }
 
-void Renderer::Impl::buildJobs(const World& world) {
+void Renderer::Impl::buildJobs(const World& world, const Camera& camera, Vec viewDirection, bool editor) {
     using namespace DirectX;
     opaque.clear();
     transparent.clear();
-    const auto viewDirection = forward(radians(world.camera.yaw), radians(world.camera.pitch));
     for (const auto& [id, entity] : world.entities) {
         if (!entity.visible || entity.color.a <= 0 || entity.size.x == 0 || entity.size.y == 0 ||
             entity.size.z == 0) continue;
-        const Texture* overrideTexture = entity.texture.empty() ? nullptr : &texture(entity.texture);
+        const Texture* overrideTexture = entity.texture.empty() ? nullptr : &frameTexture(entity.texture, editor);
         const auto spin = rotation(entity.rotation);
         const auto transform = XMMatrixScaling(entity.size.x, entity.size.y, entity.size.z) * spin *
             XMMatrixTranslation(entity.position.x, entity.position.y, entity.position.z);
@@ -475,12 +554,13 @@ void Renderer::Impl::buildJobs(const World& world) {
         const auto enqueue = [&](const Geometry& geometry) {
             const auto* material = overrideTexture ? overrideTexture :
                 geometry.texture.view ? &geometry.texture : &white;
-            constants.color = {entity.color.r * geometry.color.r, entity.color.g * geometry.color.g,
-                               entity.color.b * geometry.color.b, entity.color.a * geometry.color.a};
+            constants.color = material == &missingAsset ? Color{} : Color{
+                entity.color.r * geometry.color.r, entity.color.g * geometry.color.g,
+                entity.color.b * geometry.color.b, entity.color.a * geometry.color.a};
             XMFLOAT3 center;
             XMStoreFloat3(&center, XMVector3TransformCoord(
                 XMVectorSet(geometry.center.x, geometry.center.y, geometry.center.z, 1), transform));
-            const Vec fromCamera = Vec{center.x, center.y, center.z} - world.camera.position;
+            const Vec fromCamera = Vec{center.x, center.y, center.z} - camera.position;
             auto& target = constants.color.a < 1 || material->transparent ? transparent : opaque;
             const auto* palette = geometry.skin >= 0 && entity.animator ?
                 &entity.animator->palette(static_cast<unsigned>(geometry.skin)) : nullptr;
@@ -489,8 +569,11 @@ void Renderer::Impl::buildJobs(const World& world) {
         };
         if (entity.mesh.empty()) {
             enqueue(cube);
+        } else if (const auto* geometry = frameMesh(entity, world.meshes.get(), editor)) {
+            for (const auto& primitive : *geometry) enqueue(primitive);
         } else {
-            for (const auto& primitive : mesh(entity, world.meshes.get())) enqueue(primitive);
+            overrideTexture = &missingAsset;
+            enqueue(cube);
         }
     }
     std::stable_sort(transparent.begin(), transparent.end(),
@@ -544,8 +627,21 @@ void Renderer::open(const Path& root, const std::string& title, int width, int h
     p = std::move(next);
 }
 
+void Renderer::attach(const Path& root, void* hwnd) {
+    if (!hwnd) throw std::runtime_error("Invalid editor viewport window");
+    p.reset();
+    auto next = std::make_unique<Impl>();
+    next->root = std::filesystem::canonical(root);
+    std::string error;
+    if (!next->surface.initialize({}, 0, 0, false, error, static_cast<HWND>(hwnd))) {
+        throw std::runtime_error(error);
+    }
+    next->setup();
+    p = std::move(next);
+}
+
 bool Renderer::poll(Input& input) {
-    if (!p) return false;
+    if (!p || p->surface.attached()) return false;
     auto& surface = p->surface;
     if (!p->offscreen && !surface.pollEvents()) return false;
     surface.setRelativeMouse(surface.focused());
@@ -574,34 +670,65 @@ bool Renderer::poll(Input& input) {
 
 void Renderer::draw(const World& world, const std::vector<Draw>& ui) {
     if (!p) throw std::runtime_error("Renderer has not been opened");
-    auto& surface = p->surface;
+    View view{world.camera};
+    view.camera.pitch = std::clamp(view.camera.pitch, -89.9f, 89.9f);
+    p->drawFrame(world, view, ui, false);
+}
+
+void Renderer::drawView(const World& world, const View& view, const std::vector<Draw>& ui) {
+    if (!p) throw std::runtime_error("Renderer has not been opened");
+    p->drawFrame(world, view, ui, true);
+}
+
+const std::vector<std::string>& Renderer::warnings() const {
+    static const std::vector<std::string> empty;
+    return p ? p->warnings : empty;
+}
+
+void Renderer::Impl::drawFrame(const World& world, const View& view, const std::vector<Draw>& ui,
+                               bool editor) {
+    warnings.clear();
     auto* ctx = surface.context();
     const float clear[]{world.background.r, world.background.g, world.background.b, world.background.a};
-    surface.beginFrame(clear);
+    if (!surface.beginFrame(clear)) return;
 
-    const auto scene = makeScene(world, static_cast<float>(surface.width()) / surface.height());
-    p->buildJobs(world);
-    ctx->UpdateSubresource(p->sceneBuffer.Get(), 0, nullptr, &scene, 0, 0);
-    ID3D11Buffer* buffers[]{p->sceneBuffer.Get(), p->objectBuffer.Get()};
+    const auto basis = viewBasis(view);
+    const auto scene = makeScene(world, view.camera, basis,
+                                 static_cast<float>(surface.width()) / surface.height(), editor);
+    const auto sortDirection = editor ? basis.forward
+        : forward(radians(world.camera.yaw), radians(world.camera.pitch));
+    buildJobs(world, view.camera, sortDirection, editor);
+    ctx->UpdateSubresource(sceneBuffer.Get(), 0, nullptr, &scene, 0, 0);
+    ID3D11Buffer* buffers[]{sceneBuffer.Get(), objectBuffer.Get()};
     ctx->VSSetConstantBuffers(0, ARRAYSIZE(buffers), buffers);
     ctx->PSSetConstantBuffers(0, ARRAYSIZE(buffers), buffers);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ctx->PSSetShader(p->ps.Get(), nullptr, 0);
-    ctx->PSSetSamplers(0, 1, p->sampler.GetAddressOf());
-    ctx->OMSetDepthStencilState(p->writeDepth.Get(), 0);
+    ctx->PSSetShader(ps.Get(), nullptr, 0);
+    ctx->PSSetSamplers(0, 1, sampler.GetAddressOf());
+    ctx->OMSetDepthStencilState(writeDepth.Get(), 0);
     ctx->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
-    p->drawJobs(p->opaque);
-    if (!p->transparent.empty()) {
-        ctx->OMSetDepthStencilState(p->readDepth.Get(), 0);
-        ctx->OMSetBlendState(p->blend.Get(), nullptr, 0xffffffffu);
-        p->drawJobs(p->transparent);
+    drawJobs(opaque);
+    if (!transparent.empty()) {
+        ctx->OMSetDepthStencilState(readDepth.Get(), 0);
+        ctx->OMSetBlendState(blend.Get(), nullptr, 0xffffffffu);
+        drawJobs(transparent);
     }
-    p->canvas->begin();
+    canvas->begin();
     for (const auto& draw : ui) {
-        auto* image = draw.kind == Draw::Image ? p->texture(draw.text).view.Get() : nullptr;
-        p->canvas->draw(draw, image);
+        if (draw.kind != Draw::Image) {
+            canvas->draw(draw);
+            continue;
+        }
+        const auto& image = frameTexture(draw.text, editor);
+        if (&image == &missingAsset) {
+            auto placeholder = draw;
+            placeholder.color = {};
+            canvas->draw(placeholder, image.view.Get());
+        } else {
+            canvas->draw(draw, image.view.Get());
+        }
     }
-    p->canvas->end();
+    canvas->end();
     surface.present();
 }
 

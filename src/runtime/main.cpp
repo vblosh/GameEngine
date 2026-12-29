@@ -5,7 +5,10 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <fcntl.h>
 #include <iostream>
+#include <io.h>
+#include <optional>
 #include <stdexcept>
 
 namespace {
@@ -37,7 +40,7 @@ Json readJson(const Path& path) {
 struct Options {
     Path game, capture, input;
     unsigned frames = 0, seed = 1;
-    bool headless = false, help = false;
+    bool headless = false, help = false, previewStdin = false;
 };
 
 Options parse(int argc, wchar_t** argv) {
@@ -62,6 +65,7 @@ Options parse(int argc, wchar_t** argv) {
         else if (key == L"--capture") opts.capture = argument();
         else if (key == L"--input") opts.input = argument();
         else if (key == L"--headless") opts.headless = true;
+        else if (key == L"--preview-stdin") opts.previewStdin = true;
         else if (key == L"--help") opts.help = true;
         else throw std::runtime_error("Unknown option " + utf8(key));
     }
@@ -73,6 +77,20 @@ Options parse(int argc, wchar_t** argv) {
     if (!opts.capture.empty() && !opts.frames) opts.frames = 1;
     if (opts.headless && !opts.frames) opts.frames = 36000;
     return opts;
+}
+
+std::string readPreviewScene() {
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1)
+        throw std::runtime_error("Cannot open preview scene from stdin");
+    std::string scene;
+    char buffer[8192];
+    do {
+        std::cin.read(buffer, sizeof(buffer));
+        scene.append(buffer, static_cast<size_t>(std::cin.gcount()));
+    } while (std::cin);
+    if (std::cin.bad() || !std::cin.eof())
+        throw std::runtime_error("Cannot read preview scene from stdin");
+    return scene;
 }
 
 struct Manifest {
@@ -141,6 +159,7 @@ class Session {
     Context ctx;
     std::unique_ptr<Scripts> scripts;
     std::string scene;
+    std::optional<std::string> previewScene;
 
     void load(std::string next) {
         if (scripts) {
@@ -153,14 +172,25 @@ class Session {
         ctx.time = 0;
         ctx.ui.clear();
         scene = std::move(next);
-        ctx.world.load(ctx.root / std::u8string(scene.begin(), scene.end()));
+        if (previewScene) {
+            try { ctx.world.loadJson(*previewScene); }
+            catch (const std::exception& error) {
+                throw std::runtime_error("preview scene: " + std::string(error.what()));
+            }
+        } else {
+            ctx.world.load(ctx.root / std::u8string(scene.begin(), scene.end()));
+        }
         scripts = std::make_unique<Scripts>();
         scripts->start(ctx, ctx.root / std::u8string(config.script.begin(), config.script.end()));
     }
 
     void update(unsigned frame) {
-        if (ctx.restart || !ctx.nextScene.empty())
-            load(ctx.nextScene.empty() ? scene : ctx.nextScene);
+        if (!ctx.nextScene.empty()) {
+            previewScene.reset();
+            load(ctx.nextScene);
+        } else if (ctx.restart) {
+            load(scene);
+        }
         replay.apply(ctx.input, frame);
         ctx.ui.clear();
         ctx.time += tick;
@@ -187,6 +217,7 @@ public:
         ctx.seed = opts.seed;
         ctx.input.width = config.width;
         ctx.input.height = config.height;
+        if (opts.previewStdin) previewScene = readPreviewScene();
         bool offscreen = !opts.capture.empty();
         if (!ctx.headless || offscreen)
             renderer.open(ctx.root, config.name, config.width, config.height, offscreen);
@@ -233,9 +264,10 @@ int wmain(int argc, wchar_t** argv) {
         const auto opts = parse(argc, argv);
         if (opts.help) {
             std::cout << "GameEngine [--game FOLDER] [--headless] [--frames N] [--seed N]\n"
-                         "           [--input events.json] [--capture frame.bmp]\n"
+                         "           [--input events.json] [--capture frame.bmp] [--preview-stdin]\n"
                          "Defaults to game.json beside the executable or the packaged Arena.\n"
-                         "Headless runs stop after 36000 ticks unless --frames is supplied.\n";
+                         "Headless runs stop after 36000 ticks unless --frames is supplied.\n"
+                         "--preview-stdin reads the initial scene JSON from stdin until EOF.\n";
             return 0;
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
