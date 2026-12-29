@@ -12,6 +12,10 @@ Double-click **GameEngine.exe** and choose **Single Player**, **Host Game** or *
 
 See [the two games and their controls](docs/Games.md). Arena's opponents use a skinned soldier with 17 clips. See [animated characters](docs/Animation.md) to use the rig or bring your own.
 
+## Edit a level
+
+Double-click **LevelEditor.exe** and pick a game, or run `.\LevelEditor.exe --game games/Sandbox`. Draw walls and floors, position meshes, edit lights and link waypoints. **F5** plays the current edits offline without saving or opening the multiplayer menu. See the [editor guide](docs/Editor.md) for a walkthrough and shortcuts.
+
 ## Create a game
 
 1. Copy `games/Sandbox` to `games/MyGame`. In its `game.json`, change the display name. Paths in the manifest are relative to the game directory.
@@ -64,9 +68,9 @@ cmake --install build --prefix dist
 .\dist\GameEngine.exe
 ```
 
-For a player-only build without Python, configure with `-DBUILD_TESTING=OFF`. To iterate on source game data before installing, use `.\build\GameEngine.exe --game games/Arena`. The install directory holds copies of both games.
+For a build without Python or tests, configure with `-DBUILD_TESTING=OFF`. To iterate on source game data before installing, use `.\build\GameEngine.exe --game games/Arena`. The install directory holds copies of both games.
 
-Run `python tools/package.py` after testing the Release build to create the source and player ZIP files in `out`.
+Run `python tools/package.py` after testing the Release build to create the source archive and the portable editor and player ZIP in `out`.
 
 ## Run diagnostics
 
@@ -82,6 +86,6 @@ Run `python tools/package.py` after testing the Release build to create the sour
 
 ## Implementation boundaries
 
-The C++20 host owns scene loading, the fixed-step simulation, skeletal playback, audio and rendering. Lua owns game rules and AI. Use static or skinned glTF 2.0 or GLB triangle meshes with base-color textures, PNG or JPEG images and PCM WAV sound effects. Entity size scales imported geometry. The renderer uses directional fill and up to 32 point lights. It does not implement full PBR materials or compressed mesh extensions. Collision uses swept, axis-aligned boxes including for imported meshes. Navigation uses authored waypoint edges. Games can opt into the [Lua networking API](docs/Lua.md#lan-networking). This distribution contains the player and example games.
+The C++20 host owns scene loading, the fixed-step simulation, skeletal playback, audio and rendering. Lua owns game rules and AI. Use static or skinned glTF 2.0 or GLB triangle meshes with base-color textures, PNG or JPEG images and PCM WAV sound effects. Entity size scales imported geometry. The renderer uses directional fill and up to 32 point lights. It does not implement full PBR materials or compressed mesh extensions. Collision uses swept, axis-aligned boxes including for imported meshes. Navigation uses authored waypoint edges. Games can opt into the [Lua networking API](docs/Lua.md#lan-networking). This distribution contains the editor, player and example games.
 
 See [source and distribution notices](THIRD_PARTY.md).

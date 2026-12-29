@@ -23,3 +23,6 @@ for endpoint in ("", "localhost", "300.1.1.1", "1.1.1", "127.0.0.1:", "127.0.0.1
     assert "address" in run("--join", endpoint) or "port" in run("--join", endpoint)
 assert "multiplayer" in run("--game", games / "Sandbox", "--host")
 assert "after 2 ticks" in run("--offline", "--headless", "--frames", "2", expected=0)
+
+for mode in (("--host",), ("--join", "127.0.0.1")):
+    assert "conflict" in run("--preview-stdin", *mode), mode

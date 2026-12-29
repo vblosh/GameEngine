@@ -91,61 +91,67 @@ Entity readEntity(const Json& value) {
         throw std::runtime_error("entity size components must be positive");
     return entity;
 }
+World readWorld(const Json& data, const std::shared_ptr<MeshCache>& meshes) {
+    if (!data.is_object()) throw std::runtime_error("scene root must be an object");
+
+    World loaded;
+    loaded.meshes = meshes;
+    if (data.contains("camera")) {
+        const auto& cameraData = data["camera"];
+        if (!cameraData.is_object()) throw std::runtime_error("camera must be an object");
+        loaded.camera.position = vectorOr(cameraData, "position");
+        loaded.camera.pitch = numberOr(cameraData, "pitch", loaded.camera.pitch);
+        loaded.camera.yaw = numberOr(cameraData, "yaw", loaded.camera.yaw);
+        loaded.camera.fov = numberOr(cameraData, "fov", loaded.camera.fov);
+        if (loaded.camera.fov <= 0 || loaded.camera.fov >= 180)
+            throw std::runtime_error("camera field of view must be between 0 and 180 degrees");
+    }
+    loaded.background = colorOr(data, "background", loaded.background);
+
+    for (const auto& value : arrayOrEmpty(data, "lights")) {
+        if (!value.is_object()) throw std::runtime_error("light must be an object");
+        Light light;
+        light.position = vectorOr(value, "position");
+        light.color = colorOr(value, "color");
+        light.radius = numberOr(value, "radius", light.radius);
+        light.intensity = numberOr(value, "intensity", light.intensity);
+        if (light.radius <= 0) throw std::runtime_error("light radius must be positive");
+        loaded.lights.push_back(light);
+    }
+    for (const auto& value : arrayOrEmpty(data, "entities")) {
+        try {
+            loaded.spawn(readEntity(value));
+        } catch (const std::exception& error) {
+            throw std::runtime_error("entity " + std::to_string(loaded.entities.size()) + ": " + error.what());
+        }
+    }
+    for (const auto& value : arrayOrEmpty(data, "waypoints"))
+        loaded.waypoints.push_back(vector(value));
+    for (const auto& value : arrayOrEmpty(data, "edges")) {
+        if (!value.is_array() || value.size() != 2)
+            throw std::runtime_error("edge must contain two waypoint indices");
+        const auto a = index(value[0]);
+        const auto b = index(value[1]);
+        if (a >= loaded.waypoints.size() || b >= loaded.waypoints.size())
+            throw std::runtime_error("edge references a missing waypoint");
+        loaded.edges.emplace_back(a, b);
+    }
+    return loaded;
+}
 } // namespace
 
 void World::load(const Path& scene) {
     try {
         std::ifstream input(scene);
         if (!input) throw std::runtime_error("unable to open scene file");
-        const auto data = Json::parse(input);
-        if (!data.is_object()) throw std::runtime_error("scene root must be an object");
-
-        World loaded;
-        loaded.meshes = meshes;
-        if (data.contains("camera")) {
-            const auto& cameraData = data["camera"];
-            if (!cameraData.is_object()) throw std::runtime_error("camera must be an object");
-            loaded.camera.position = vectorOr(cameraData, "position");
-            loaded.camera.pitch = numberOr(cameraData, "pitch", loaded.camera.pitch);
-            loaded.camera.yaw = numberOr(cameraData, "yaw", loaded.camera.yaw);
-            loaded.camera.fov = numberOr(cameraData, "fov", loaded.camera.fov);
-            if (loaded.camera.fov <= 0 || loaded.camera.fov >= 180)
-                throw std::runtime_error("camera field of view must be between 0 and 180 degrees");
-        }
-        loaded.background = colorOr(data, "background", loaded.background);
-
-        for (const auto& value : arrayOrEmpty(data, "lights")) {
-            if (!value.is_object()) throw std::runtime_error("light must be an object");
-            Light light;
-            light.position = vectorOr(value, "position");
-            light.color = colorOr(value, "color");
-            light.radius = numberOr(value, "radius", light.radius);
-            light.intensity = numberOr(value, "intensity", light.intensity);
-            if (light.radius <= 0) throw std::runtime_error("light radius must be positive");
-            loaded.lights.push_back(light);
-        }
-        for (const auto& value : arrayOrEmpty(data, "entities")) {
-            try {
-                loaded.spawn(readEntity(value));
-            } catch (const std::exception& error) {
-                throw std::runtime_error("entity " + std::to_string(loaded.entities.size()) + ": " + error.what());
-            }
-        }
-        for (const auto& value : arrayOrEmpty(data, "waypoints"))
-            loaded.waypoints.push_back(vector(value));
-        for (const auto& value : arrayOrEmpty(data, "edges")) {
-            if (!value.is_array() || value.size() != 2)
-                throw std::runtime_error("edge must contain two waypoint indices");
-            const auto a = index(value[0]);
-            const auto b = index(value[1]);
-            if (a >= loaded.waypoints.size() || b >= loaded.waypoints.size())
-                throw std::runtime_error("edge references a missing waypoint");
-            loaded.edges.emplace_back(a, b);
-        }
-        *this = std::move(loaded);
+        *this = readWorld(Json::parse(input), meshes);
     } catch (const std::exception& error) {
         throw std::runtime_error("scene " + scene.string() + ": " + error.what());
     }
+}
+
+void World::loadJson(std::string_view text) {
+    *this = readWorld(Json::parse(text), meshes);
 }
 
 Id World::spawn(Entity entity) {

@@ -35,6 +35,21 @@ end
         (self.root / "game.json").write_text(json.dumps(data))
         return [exe, "--game", self.root]
 
+    def test_editor_preview_skips_multiplayer_menu(self):
+        args = self.game("Preview")
+        (self.root / "game.lua").write_text("""
+function OnStart()
+    assert(World.find("unsaved"))
+    Game.log("editor scene loaded")
+    Game.quit()
+end
+""")
+        result = subprocess.run([*args, "--preview-stdin"], input='{"entities":[{"name":"unsaved"}]}',
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("editor scene loaded", result.stdout)
+        self.assertNotIn("main visible", result.stdout)
+
     def test_resume(self):
         result = subprocess.run([*self.game("Resume"), "--host", "--port", str(self.port),
                                  "--frames", "20"], capture_output=True, text=True, timeout=4, check=True)

@@ -9,6 +9,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <utility>
 
@@ -144,6 +145,17 @@ public:
 
 struct Camera { Vec position; float yaw = 0, pitch = 0, fov = 80; };
 
+struct View {
+    Camera camera;
+    Vec up{0, 0, 1};
+    float orthoWidth = 0; // world units across the viewport, zero for perspective
+};
+
+// Pixel coordinates use a top-left origin and z stores camera-forward distance.
+// The viewport dimensions must be positive. Perspective projection requires nonzero depth.
+Vec project(const View& view, Vec point, int width, int height);
+Vec unproject(const View& view, Vec pixelDepth, int width, int height);
+
 struct World {
     std::shared_ptr<MeshCache> meshes;
     std::map<Id, Entity> entities;
@@ -155,6 +167,7 @@ struct World {
     std::vector<std::pair<unsigned, unsigned>> edges;
     std::vector<std::pair<Id, Id>> contacts;
     void load(const Path& scene);
+    void loadJson(std::string_view text);
     Id spawn(Entity e);
     void destroy(Id id);
     Entity* get(Id id);
@@ -190,8 +203,13 @@ public:
     Renderer();
     ~Renderer();
     void open(const Path& root, const std::string& title, int width, int height, bool offscreen = false);
+    // The caller retains the window and its input handling.
+    void attach(const Path& root, void* hwnd);
     bool poll(Input& input);
     void draw(const World& world, const std::vector<Draw>& ui);
+    void drawView(const World& world, const View& view, const std::vector<Draw>& ui);
+    // Asset failures in the latest editor frame.
+    const std::vector<std::string>& warnings() const;
     bool captureBmp(const Path& file) const;
 };
 

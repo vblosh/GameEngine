@@ -73,7 +73,7 @@ D3D11RenderDevice::~D3D11RenderDevice() {
     }
     if (context_) context_->ClearState();
     swapChain_.Reset();
-    if (window_) DestroyWindow(window_);
+    if (window_ && !borrowed_) DestroyWindow(window_);
 }
 
 void D3D11RenderDevice::createWindow(std::string_view title) {
@@ -102,14 +102,24 @@ void D3D11RenderDevice::createWindow(std::string_view title) {
 }
 
 bool D3D11RenderDevice::initialize(std::string_view title, unsigned width, unsigned height,
-        bool offscreen, std::string& error) {
+        bool offscreen, std::string& error, HWND borrowedWindow) {
     try {
+        if (borrowedWindow) {
+            RECT client{};
+            if (!GetClientRect(borrowedWindow, &client)) {
+                throw std::runtime_error("Invalid editor viewport window");
+            }
+            width = static_cast<unsigned>(std::max(1L, client.right));
+            height = static_cast<unsigned>(std::max(1L, client.bottom));
+            window_ = borrowedWindow;
+            borrowed_ = true;
+        }
         if (width == 0 || height == 0 || width > 16384 || height > 16384) {
             throw std::runtime_error("Invalid renderer dimensions");
         }
         width_ = requestedWidth_ = width;
         height_ = requestedHeight_ = height;
-        if (!offscreen) createWindow(title);
+        if (!offscreen && !borrowed_) createWindow(title);
 
         constexpr D3D_FEATURE_LEVEL levels[]{D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
                                             D3D_FEATURE_LEVEL_10_0};
@@ -133,8 +143,8 @@ bool D3D11RenderDevice::initialize(std::string_view title, unsigned width, unsig
 
             DXGI_SWAP_CHAIN_DESC desc{};
             desc.BufferCount = 1;
-            desc.BufferDesc.Width = width;
-            desc.BufferDesc.Height = height;
+            desc.BufferDesc.Width = width_;
+            desc.BufferDesc.Height = height_;
             desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             desc.OutputWindow = window_;
@@ -142,12 +152,13 @@ bool D3D11RenderDevice::initialize(std::string_view title, unsigned width, unsig
             desc.Windowed = TRUE;
             desc.SwapEffect = DXGI_SWAP_EFFECT_SEQUENTIAL;
             check(factory->CreateSwapChain(device_.Get(), &desc, swapChain_.GetAddressOf()),
-                  "Create game swap chain");
-            factory->MakeWindowAssociation(window_, DXGI_MWA_NO_ALT_ENTER);
+                  "Create window swap chain");
+            factory->MakeWindowAssociation(window_, DXGI_MWA_NO_ALT_ENTER |
+                (borrowed_ ? DXGI_MWA_NO_WINDOW_CHANGES : 0));
         }
 
         createTargets();
-        if (window_) ShowWindow(window_, SW_SHOW);
+        if (window_ && !borrowed_) ShowWindow(window_, SW_SHOW);
         return true;
     } catch (const std::exception& exception) {
         error = exception.what();
@@ -186,7 +197,7 @@ void D3D11RenderDevice::resize(unsigned width, unsigned height) {
     target_.Reset();
     depth_.Reset();
     backBuffer_.Reset();
-    check(swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0), "Resize game window");
+    check(swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0), "Resize window swap chain");
     width_ = width;
     height_ = height;
     createTargets();
@@ -360,13 +371,21 @@ POINT D3D11RenderDevice::takeMouseDelta() {
     return std::exchange(mouseDelta_, POINT{});
 }
 
-void D3D11RenderDevice::beginFrame(const float clear[4]) {
+bool D3D11RenderDevice::beginFrame(const float clear[4]) {
+    if (borrowed_) {
+        RECT client{};
+        if (!GetClientRect(window_, &client) || IsRectEmpty(&client)) return false;
+        const auto width = static_cast<unsigned>(client.right);
+        const auto height = static_cast<unsigned>(client.bottom);
+        if (width != width_ || height != height_) resize(width, height);
+    }
     context_->ClearRenderTargetView(target_.Get(), clear);
     context_->ClearDepthStencilView(depth_.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
     context_->OMSetRenderTargets(1, target_.GetAddressOf(), depth_.Get());
     const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(width_),
                                   static_cast<float>(height_), 0.0f, 1.0f};
     context_->RSSetViewports(1, &viewport);
+    return true;
 }
 
 void D3D11RenderDevice::present() {

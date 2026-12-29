@@ -35,7 +35,8 @@ public:
     D3D11RenderDevice& operator=(const D3D11RenderDevice&) = delete;
 
     bool initialize(std::string_view title, unsigned width, unsigned height,
-                    bool offscreen, std::string& error);
+                    bool offscreen, std::string& error, HWND borrowedWindow = nullptr);
+    bool attached() const { return borrowed_; }
     bool pollEvents();
     bool key(unsigned virtualKey) const;
     bool takePress(unsigned virtualKey);
@@ -44,7 +45,7 @@ public:
     std::string takeText();
     bool focused() const;
     void setRelativeMouse(bool enabled);
-    void beginFrame(const float clear[4]);
+    bool beginFrame(const float clear[4]);
     void present();
     bool captureBmp(const std::filesystem::path& path) const;
 
@@ -67,6 +68,7 @@ private:
     unsigned requestedWidth_ = 0;
     unsigned requestedHeight_ = 0;
     bool close_ = false;
+    bool borrowed_ = false;
     bool rawMouse_ = false;
     bool relativeMouse_ = false;
     std::array<bool, 256> keys_{};
