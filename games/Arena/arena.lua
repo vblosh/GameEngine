@@ -189,7 +189,10 @@ end
 local function endMatch(actor)
     winner = actor
     for _, fighter in ipairs(actors) do
-        if fighter.body then Physics.move(fighter.body, v(0, 0, 0)) end
+        if fighter.body then
+            Physics.move(fighter.body, v(0, 0, 0))
+            if fighter.visual then playMotion(fighter, "Idle", true, 1, 0.15) end
+        end
     end
     sound("victory", 0.8)
     Game.log(string.format(

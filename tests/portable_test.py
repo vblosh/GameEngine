@@ -8,6 +8,61 @@ import sys
 import tempfile
 
 build = Path(sys.argv[1]).resolve()
+
+
+def check_rig_capture(root, run):
+    """Red skinned triangle and green rigid child both follow a reflected joint."""
+    game = root / "rig"
+    game.mkdir()
+    (game / "game.json").write_text(json.dumps(dict(name="Rig", width=400, height=300,
+                                                   scene="scene.json", script="main.lua")))
+    (game / "main.lua").write_text("")
+    (game / "scene.json").write_text(json.dumps(dict(background=[0, 0, 0], entities=[
+        dict(mesh="rig.gltf", position=[3, 0, 0], animation=dict(clip="Move", loop=False))])))
+    data = bytearray()
+    views, accessors = [], []
+
+    def field(kind, count, values, joints=False):
+        blob = bytes(values) if joints else struct.pack(f"<{len(values)}f", *values)
+        views.append(dict(buffer=0, byteOffset=len(data), byteLength=len(blob)))
+        data.extend(blob)
+        accessors.append(dict(bufferView=len(views)-1, type=kind, count=count,
+                              componentType=5121 if joints else 5126))
+        return len(accessors)-1
+
+    pos = field("VEC3", 3, [-.35,-.3,0, 0,.3,0, .35,-.3,0])
+    joints = field("VEC4", 3, [0]*12, True)
+    weights = field("VEC4", 3, [1,0,0,0]*3)
+    inverse = field("MAT4", 1, [-1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1])
+    times = field("SCALAR", 2, [0,1])
+    motion = field("VEC3", 2, [0,0,0, 0,.8,0])
+    model = dict(asset=dict(version="2.0"), scenes=[dict(nodes=[0,2])],
+                 nodes=[dict(scale=[-1,1,1], children=[1]), dict(mesh=1, translation=[1,0,0]),
+                        dict(mesh=0, skin=0)], skins=[dict(joints=[0], inverseBindMatrices=inverse)],
+                 buffers=[dict(uri="rig.bin", byteLength=len(data))], accessors=accessors, bufferViews=views,
+                 materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=c)) for c in ([1,0,0,1],[0,1,0,1])],
+                 meshes=[dict(primitives=[dict(material=0, attributes=dict(POSITION=pos, JOINTS_0=joints,
+                                                                            WEIGHTS_0=weights))]),
+                         dict(primitives=[dict(material=1, attributes=dict(POSITION=pos))])],
+                 animations=[dict(name="Move", samplers=[dict(input=times, output=motion)],
+                                  channels=[dict(sampler=0, target=dict(node=0, path="translation"))])])
+    (game / "rig.gltf").write_text(json.dumps(model))
+    (game / "rig.bin").write_bytes(data)
+
+    def rows(tick):
+        path = root / "rig.bmp"
+        run("--game", game, "--frames", str(tick), "--capture", path)
+        bmp = path.read_bytes()
+        offset = struct.unpack_from("<I", bmp, 10)[0]
+        for channel in (2, 1):
+            hits = [i // 400 for i, pixel in enumerate(bmp[offset+channel::4]) if pixel > 60]
+            assert len(hits) > 400, f"culled triangle in BGR channel {channel}"
+            yield sum(hits) / len(hits)
+
+    for start, end in zip(rows(1), rows(60), strict=True):
+        assert 58 < abs(end-start) < 66, "attachment did not follow joint translation"
+
+
 with tempfile.TemporaryDirectory(prefix="GameEngine portable ") as folder:
     root = Path(folder)
     install = root / "player"
@@ -35,6 +90,7 @@ with tempfile.TemporaryDirectory(prefix="GameEngine portable ") as folder:
         target.unlink()
         return hashlib.sha256(bmp).digest()
 
+    check_rig_capture(root, run)
     arena = snapshot()
     sandbox = snapshot("--game", "player/games/Sandbox")
     assert arena != sandbox

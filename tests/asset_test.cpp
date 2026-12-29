@@ -202,6 +202,34 @@ void checkSkin() {
     require(mirrored.load(file.path).primitives.at(0).indices.at(1) == 1,
             "scene-less skin mirrors at its lowest common ancestor");
 
+    auto cancelled = fixture;
+    cancelled.document["nodes"][0]["matrix"][0] = -1;
+    cancelled.document["skins"][0]["inverseBindMatrices"] = cancelled.document["accessors"].size();
+    cancelled.addFloats("MAT4", 2, {-1,0,0,0, 0,1,0,0, 0,0,1,0, 2,-1,-1,1,
+                                    -1,0,0,0, 0,1,0,0, 0,0,1,0, 2,-1,0,1});
+    const auto restored = cancelled.load(file.path);
+    require(restored.primitives.front().indices == primitive.indices,
+            "inverse bind did not cancel reflected skeleton winding");
+
+    // Visit the prop before the mesh that introduces the skin.
+    auto equipped = fixture;
+    equipped.document["nodes"][2]["children"] = {5};
+    equipped.document["nodes"].push_back(Json::parse(R"({"name":"Grip","translation":[0,0,0.5],"mesh":1})"));
+    equipped.document["meshes"].push_back(Json::parse(R"({"primitives":[{"attributes":{"POSITION":0},"indices":8}]})"));
+    auto armed = std::make_shared<ge::Mesh>(equipped.load(file.path));
+    const auto& prop = armed->primitives.front();
+    require(prop.skin >= 0 && prop.influences.size() == prop.vertices.size(),
+            "rigid prop baked at import instead of following animated parent");
+    ge::Animator pose(armed);
+    pose.play({"Move", false});
+    const auto origin = [&]() {
+        const auto& m = pose.palette(prop.skin).at(prop.influences.front().joints[0]);
+        return ge::Vec{m[12], m[13], m[14]};
+    };
+    require((origin() - ge::Vec{1.5f,-2,1}).length() < 0.0001f, "prop rest offset");
+    pose.advance(2);
+    require((origin() - ge::Vec{5.5f,-5,4}).length() < 0.0001f, "prop follows hand rotation and translation");
+
     auto large = defaults;
     auto& nodes = large.document["nodes"];
     auto& joints = large.document["skins"][0]["joints"];

@@ -145,6 +145,15 @@ return {
             assert(overlays[name], "missing overlay " .. name)
         end
         assert(deathRespawns > 0 and muzzleFlashes == muzzleQueries and muzzleTraces > 0)
+        local survivors = 0
+        for _, name in pairs(bodies) do
+            local visual = visualByFighter[name]
+            if visual then
+                survivors = survivors + 1
+                assert(Animation.current(visual) == "Idle", name .. " still moving after victory")
+            end
+        end
+        assert(survivors > 0, "match ended without a surviving bot to check")
         print("Arena animation probe passed")
     end,
 }

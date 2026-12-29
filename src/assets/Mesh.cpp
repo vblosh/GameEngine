@@ -219,11 +219,15 @@ void normalizeRotation(Float4& rotation, float tolerance = 0.001f) {
     for (auto& component : rotation) component /= length;
 }
 
+Transform affineTransform(const Mat4& m) {
+    return {{m[0], m[1], m[2]}, {m[4], m[5], m[6]}, {m[8], m[9], m[10]}, {m[12], m[13], m[14]}};
+}
+
 Transform getTransform(const Json& node) {
     if (node.contains("matrix")) {
         const auto m = floats<16>(node.at("matrix"));
         requireAffine(m);
-        return {{m[0], m[1], m[2]}, {m[4], m[5], m[6]}, {m[8], m[9], m[10]}, {m[12], m[13], m[14]}};
+        return affineTransform(m);
     }
 
     Transform transform;
@@ -321,7 +325,7 @@ class Importer {
     std::vector<Bytes> buffers;
     std::map<size_t, std::shared_ptr<Image>> images;
     std::map<size_t, int> skinIndices;
-    std::vector<bool> mirroredSkins;
+    std::vector<std::vector<Transform>> bindPalettes;
     Mesh mesh;
 
     const Json& get(const char* table, size_t index) const {
@@ -465,12 +469,6 @@ class Importer {
             require(skeleton < mesh.nodes.size(), "glTF skin references an invalid skeleton node");
             const auto root = std::find(common.begin(), common.end(), static_cast<int>(skeleton));
             require(root != common.end(), "glTF skeleton node is not an ancestor of all joints");
-            common.erase(root + 1, common.end());
-        }
-        int winding = 1;
-        for (auto ancestor : common) {
-            const auto det = getTransform(get("nodes", ancestor)).determinant();
-            winding *= (det > 0) - (det < 0);
         }
 
         skin.inverseBind.resize(skin.joints.size(), identity4);
@@ -487,7 +485,6 @@ class Importer {
         require(mesh.skins.size() < std::numeric_limits<int>::max(), "Too many glTF skins");
         const auto skinIndex = static_cast<int>(mesh.skins.size());
         skinIndices.emplace(index, skinIndex);
-        mirroredSkins.push_back(winding < 0);
         mesh.skins.push_back(std::move(skin));
         return skinIndex;
     }
@@ -631,7 +628,32 @@ class Importer {
         return influences;
     }
 
-    void addPrimitive(const Json& item, const Transform& world, int skin) {
+    // Compare the actual bind-pose face with its skinned normal. A reflected
+    // joint can be cancelled by its inverse bind, even within a mixed skin.
+    bool reflectedFace(const Primitive& primitive, const Accessor& positions,
+                       unsigned a, unsigned b, unsigned c) const {
+        const auto& palette = bindPalettes[primitive.skin];
+        const auto p = positions.vector(a), q = positions.vector(b), r = positions.vector(c);
+        const auto normal = (q - p).cross(r - p);
+        Vec facing{};
+        const auto deform = [&](unsigned index, Vec point) {
+            const auto& influence = primitive.influences[index];
+            Vec result{};
+            for (size_t i = 0; i < 4; ++i) {
+                const float weight = influence.weights[i];
+                if (!weight) continue;
+                const auto& joint = palette[influence.joints[i]];
+                result += joint.point(point) * weight;
+                const float det = std::abs(joint.determinant());
+                facing += det ? joint.normal(normal) * (weight / det) : joint.vector(normal) * weight;
+            }
+            return result;
+        };
+        const Vec u = deform(a, p), v = deform(b, q), w = deform(c, r);
+        return (v - u).cross(w - u).dot(facing) < 0;
+    }
+
+    void addPrimitive(const Json& item, const Transform& world, int skin, bool rigid) {
         require(number(item, "mode", 4) == 4, "Expected glTF triangle-list primitive");
         const auto& attributes = item.at("attributes");
         const auto positions = accessor(number(attributes.at("POSITION")), "VEC3", 3);
@@ -644,7 +666,8 @@ class Importer {
 
         Primitive primitive;
         primitive.skin = skin;
-        if (skin >= 0) primitive.influences = loadInfluences(attributes, positions.count, mesh.skins[skin].joints.size());
+        if (rigid) primitive.influences.assign(positions.count, Influence{{}, {1, 0, 0, 0}});
+        else if (skin >= 0) primitive.influences = loadInfluences(attributes, positions.count, mesh.skins[skin].joints.size());
         size_t uvChannel = 0;
         if (item.contains("material")) {
             const auto& material = get("materials", number(item.at("material")));
@@ -692,7 +715,6 @@ class Importer {
         primitive.indices.reserve(count);
         // The glTF-to-engine axis mapping reflects, unless the node already does.
         const bool reverse = world.determinant() >= 0;
-        const bool mirroredSkin = skin >= 0 && mirroredSkins[skin];
         std::vector<bool> normalAssigned(normals ? 0 : positions.count);
         const auto withFlatNormal = [&](uint32_t index, Vec normal) {
             auto vertex = primitive.vertices[index];
@@ -717,6 +739,7 @@ class Importer {
                 c = indices->bits(i + 2);
             }
             require(a < positions.count && b < positions.count && c < positions.count, "glTF index exceeds vertex count");
+            const bool mirroredSkin = skin >= 0 && reflectedFace(primitive, positions, a, b, c);
             if (reverse) std::swap(b, c);
             if (!normals) {
                 const auto origin = primitive.vertices[a].position;
@@ -733,10 +756,10 @@ class Importer {
         mesh.primitives.push_back(std::move(primitive));
     }
 
-    void addMesh(const Json& item, const Transform& world, int skin = -1) {
+    void addMesh(const Json& item, const Transform& world, int skin = -1, bool rigid = false) {
         const auto& primitives = item.at("primitives");
         require(primitives.is_array(), "Expected an array of glTF primitives");
-        for (const auto& primitive : primitives) addPrimitive(primitive, world, skin);
+        for (const auto& primitive : primitives) addPrimitive(primitive, world, skin, rigid);
     }
 
     void addScene(const Json& nodes) {
@@ -747,35 +770,63 @@ class Importer {
         require(nodes.is_array(), "Expected an array of glTF scene roots");
         std::vector<PendingNode> pending;
         for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) pending.push_back({number(*it), {}});
-        std::set<size_t> seen;
+        std::map<size_t, Transform> globals;
+        std::vector<size_t> instances;
         while (!pending.empty()) {
             const auto [index, parent] = pending.back();
             pending.pop_back();
-            require(seen.insert(index).second, "Repeated or cyclic glTF scene node");
             const auto& node = get("nodes", index);
             const Transform world = parent * getTransform(node);
+            require(globals.emplace(index, world).second, "Repeated or cyclic glTF scene node");
             if (node.contains("skin")) {
                 require(node.contains("mesh"), "glTF node references a skin without a mesh");
-                const auto skin = loadSkin(number(node.at("skin")));
-                // The joint hierarchy supplies the world transform for skinned vertices.
-                addMesh(get("meshes", number(node.at("mesh"))), {}, skin);
-            } else if (node.contains("mesh")) {
-                addMesh(get("meshes", number(node.at("mesh"))), world);
+                loadSkin(number(node.at("skin")));
             }
+            if (node.contains("mesh")) instances.push_back(index);
             if (node.contains("children")) {
                 const auto& children = node.at("children");
                 require(children.is_array(), "Expected an array of glTF child nodes");
                 for (auto it = children.rbegin(); it != children.rend(); ++it) pending.push_back({number(*it), world});
             }
         }
+        std::set<unsigned> animated;
         if (!mesh.skins.empty()) {
             for (const auto& root : nodes) {
                 require(mesh.nodes[number(root)].parent == -1, "glTF scene root is also a child node");
             }
             for (const auto& skin : mesh.skins) {
-                for (auto joint : skin.joints) require(seen.contains(joint), "glTF skin joint is outside the active scene");
+                auto& palette = bindPalettes.emplace_back();
+                for (size_t i = 0; i < skin.joints.size(); ++i) {
+                    const auto joint = skin.joints[i];
+                    require(globals.contains(joint), "glTF skin joint is outside the active scene");
+                    palette.push_back(globals.at(joint) * affineTransform(skin.inverseBind[i]));
+                }
             }
             loadClips();
+            for (const auto& clip : mesh.clips)
+                for (const auto& track : clip.tracks) animated.insert(track.node);
+        }
+        // All skins and channels are known, even if a prop precedes its owner.
+        for (const auto index : instances) {
+            const auto& node = get("nodes", index);
+            const auto& item = get("meshes", number(node.at("mesh")));
+            if (node.contains("skin")) {
+                addMesh(item, {}, skinIndices.at(number(node.at("skin"))));
+                continue;
+            }
+            const auto& world = globals.at(index);
+            int ancestor = animated.empty() ? -1 : static_cast<int>(index);
+            while (ancestor >= 0 && !animated.contains(ancestor)) ancestor = mesh.nodes[ancestor].parent;
+            if (ancestor < 0) {
+                addMesh(item, world);
+                continue;
+            }
+            // A rigid attachment is a single fully weighted joint. Its own
+            // node carries the local socket offset, including rotation and scale.
+            const auto skin = static_cast<int>(mesh.skins.size());
+            mesh.skins.push_back({{static_cast<unsigned>(index)}, {identity4}});
+            bindPalettes.push_back({world});
+            addMesh(item, {}, skin, true);
         }
     }
 
