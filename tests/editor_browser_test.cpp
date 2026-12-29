@@ -1,4 +1,5 @@
 #include "Browser.hpp"
+#include "Viewport.hpp"
 
 #include <commctrl.h>
 #include <chrono>
@@ -93,6 +94,62 @@ void checkPrint(HWND pane) {
     check(rowsPainted, "WM_PRINT paints browser rows");
 }
 
+void refreshViewport(const Fixtures& fixture) {
+    const auto files = Path(__FILE__).parent_path() / "assets";
+    const auto dir = fixture.root / "replacement";
+    std::filesystem::create_directories(dir);
+    std::filesystem::copy_file(files / "red.png", dir / "red.png");
+    std::filesystem::copy_file(files / "triangle.gltf", dir / "object.gltf");
+    std::ofstream(dir / "scene.json") << R"({
+        "camera":{"position":[0,0,0]},
+        "entities":[{"texture":"red.png","position":[0,0,0],"size":[3,3,1]},
+                    {"mesh":"object.gltf","position":[-5,2,-3]}]})";
+    Document doc;
+    doc.open(dir, "scene.json");
+    Viewport view;
+    Browser browser;
+    view.create(fixture.parent, doc, {});
+    MoveWindow(view.hwnd(), 0, 0, 400, 400, FALSE);
+    view.setView(1);
+    view.overlay(0, false);
+    view.focusSelection();
+    browser.create(fixture.parent, doc, {[&]{ view.refresh(); }, {}}, []{}, []{return Vec{};});
+    const auto button = FindWindowExW(browser.assets(), nullptr, L"BUTTON", L"Refresh");
+    const auto capture = [&] {
+        check(view.capture(dir / "frame.bmp"), "capture asset refresh");
+        std::ifstream input(dir / "frame.bmp", std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    const auto red = capture();
+    std::filesystem::copy_file(files / "blue.jpg", dir / "red.png", std::filesystem::copy_options::overwrite_existing);
+    SendMessageW(button, BM_CLICK, 0, 0);
+    const auto blue = capture();
+    const size_t sample = 54 + 4 * (230 * 400 + 230);
+    check(red.size() > sample + 2 && blue.size() == red.size() &&
+          (unsigned char)red[sample + 2] > (unsigned char)red[sample] &&
+          (unsigned char)blue[sample] > (unsigned char)blue[sample + 2],
+          "Refresh must update the rendered texture at an unchanged path");
+    std::filesystem::copy_file(files / "red.png", dir / "red.png", std::filesystem::copy_options::overwrite_existing);
+    doc.open(dir, "scene.json");
+    view.refresh();
+    check(capture() == red, "same-path reopen must reload textures");
+    view.setView(2);
+    view.focusSelection();
+    const auto pick = [&] {
+        SendMessageW(view.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(240, 180));
+        SendMessageW(view.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(240, 180));
+    };
+    pick();
+    check(doc.selection == Selection{{Kind::Entity, 1}}, "pick original mesh bounds");
+    Json model = Json::parse(std::ifstream(dir / "object.gltf"));
+    model["nodes"][0]["translation"][0] = 10;
+    std::ofstream(dir / "object.gltf") << model.dump();
+    SendMessageW(button, BM_CLICK, 0, 0);
+    pick();
+    check(doc.selection == Selection{{Kind::Entity, 0}}, "pick through the old bounds after replacing geometry");
+    check(!doc.dirty(), "asset refresh does not edit the scene");
+}
+
 void exerciseBrowser(const Fixtures& fixture) {
     Browser browser;
     Document doc;
@@ -166,7 +223,17 @@ void exerciseBrowser(const Fixtures& fixture) {
     std::filesystem::copy_file(fixture.root / "assets" / L"écran.png", fixture.root / "added.png");
     const HWND button = FindWindowExW(browser.assets(), nullptr, L"BUTTON", L"Refresh");
     check(button != nullptr, "create asset refresh button");
+    const auto cache = doc.world.meshes;
+    const auto original = doc.data;
+    const auto selection = doc.selection;
+    const auto mesh = cache->get("assets/triangle.GLB");
+    std::filesystem::copy_file(Path(__FILE__).parent_path().parent_path() / "games/Arena/models/soldier.glb",
+        fixture.root / "assets/triangle.GLB", std::filesystem::copy_options::overwrite_existing);
     SendMessageW(button, BM_CLICK, 0, 0);
+    check(doc.world.meshes != cache, "Refresh must discard cached assets, even when filenames are unchanged");
+    check(doc.data == original && doc.selection == selection, "asset refresh keeps edits and selection");
+    check(doc.world.entities.at(1).animator && doc.world.meshes->get("assets/triangle.GLB") != mesh,
+          "refresh must rebuild the bind pose for the replaced asset");
     check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 3, "refresh discovers newly added assets");
     auto scene = doc.data;
     scene["lights"] = Json::array({Json::object()});
@@ -187,6 +254,7 @@ void exerciseBrowser(const Fixtures& fixture) {
 int main() {
     try {
         const Fixtures fixture;
+        refreshViewport(Fixtures{});
         exerciseBrowser(fixture);
         return 0;
     } catch (const std::exception& error) {

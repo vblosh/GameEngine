@@ -12,12 +12,18 @@ with tempfile.TemporaryDirectory(prefix="Game Preview ") as folder:
     game = root / "Grünes Spiel"
     game.mkdir()
     (game / "game.json").write_text(json.dumps({
-        "name": "Preview test", "scene": "start.json", "script": "main.lua",
+        "name": "Preview test", "multiplayer": True, "scene": "start.json", "script": "main.lua",
     }), encoding="utf-8")
     start = game / "start.json"
     start.write_text('{"entities":[{"name":"saved"}]}', encoding="utf-8")
     (game / "main.lua").write_text("""
         function OnStart()
+            local joined, joinError = pcall(Network.join, "127.0.0.1", 49199)
+            assert(not joined and joinError:find("disabled") and Network.mode() == 'offline',
+                   "preview join entered " .. Network.mode())
+            local hosted, hostError = pcall(Network.host, 49199)
+            assert(not hosted and hostError:find("disabled") and Network.mode() == 'offline',
+                   "preview host entered " .. Network.mode())
             local preview = World.find('unsaved scène')
             local saved = World.find('saved')
             assert((preview and not saved) or (saved and not preview))

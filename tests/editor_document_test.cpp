@@ -195,6 +195,14 @@ int main() {
             check(game.world.find(std::string(sample) == "Arena" ? "spawn-1" : "marker-1") != 0,
                   "preserve script markers in sample scenes");
         }
+        Document rig;
+        rig.create(Path(__FILE__).parent_path().parent_path() / "games" / "Arena");
+        rig.apply(Json::parse(R"({"entities":[{"mesh":"models/soldier.glb"},{"mesh":"absent.glb"}]})"), {});
+        const auto& actor = rig.world.entities.at(1);
+        check(actor.animator && actor.animator->current().empty() && !actor.animator->palette(0).empty(),
+              "skinned mesh without a clip needs a bind-pose palette");
+        check(!rig.world.entities.at(2).animator && rig.world.entities.at(2).mesh == "absent.glb",
+              "missing unanimated mesh remains editable");
         historyAndReferences(fixture);
         persistence(fixture);
         clipboardAndAssets(fixture);

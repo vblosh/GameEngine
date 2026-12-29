@@ -562,7 +562,11 @@ struct Browser::State {
                 const WORD code = HIWORD(wParam);
                 if (control == self.treeFilter && code == EN_CHANGE) self.updateTree();
                 if (control == self.assetFilter && code == EN_CHANGE) self.updateAssetList();
-                if (control == self.refreshButton && code == BN_CLICKED) self.scan();
+                if (control == self.refreshButton && code == BN_CLICKED) {
+                    self.scan();
+                    self.doc.refreshAssets();
+                    if (self.hooks.changed) self.hooks.changed();
+                }
                 if (control == self.assetList && code == LBN_DBLCLK) self.activateAsset();
                 return 0;
             }

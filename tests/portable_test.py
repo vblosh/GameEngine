@@ -91,6 +91,35 @@ with tempfile.TemporaryDirectory(prefix="GameEngine portable ") as folder:
         return hashlib.sha256(bmp).digest()
 
     check_rig_capture(root, run)
+    # The Move clip starts at the bind transform. Both editor views must show
+    # the same red skinned mesh and green offset socket, including with no clip.
+    def rig_view():
+        bmp = root / "editor-rig.bmp"
+        subprocess.run([install / "LevelEditor.exe", "--game", root / "rig", "--screenshot", bmp],
+                       cwd=root, check=True, timeout=30)
+        frame = bmp.read_bytes()
+        width, height = struct.unpack_from("<ii", frame, 18)
+        colors = [[], []]
+        for y in range(abs(height) // 6, abs(height) * 3 // 4):
+            row = 54 + 4 * (width * y + width // 4)
+            for x in range(width // 4, width * 2 // 3):
+                b, g, r = frame[row:row+3]
+                if r > 65 and r > 3 * max(g, b):
+                    colors[0].append(x)
+                if g > 65 and g > 3 * max(r, b):
+                    colors[1].append(x)
+                row += 4
+        assert all(len(xs) > 40 for xs in colors), [len(xs) for xs in colors]
+        return [sum(xs) / len(xs) for xs in colors]
+
+    first_pose = rig_view()
+    scene_file = root / "rig/scene.json"
+    bind_scene = json.loads(scene_file.read_text())
+    del bind_scene["entities"][0]["animation"]
+    scene_file.write_text(json.dumps(bind_scene))
+    bind_pose = rig_view()
+    assert abs(bind_pose[0] - bind_pose[1]) > 10, "rigid attachment lost bind-pose offset"
+    assert all(abs(a-b) < 1 for a,b in zip(first_pose, bind_pose)), (first_pose, bind_pose)
     arena = snapshot()
     sandbox = snapshot("--game", "player/games/Sandbox")
     assert arena != sandbox

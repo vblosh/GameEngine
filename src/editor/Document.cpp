@@ -314,7 +314,8 @@ ge::Playback readPlayback(const Json& value) {
     return playback;
 }
 
-ge::World validateScene(const Json& data, const Path& root) {
+ge::World validateScene(const Json& data, const Path& root,
+                        const std::shared_ptr<ge::MeshCache>& cache = {}) {
     Json preview = data;
     std::vector<std::pair<ge::Id, ge::Playback>> animated;
     if (auto entities = preview.find("entities"); entities != preview.end() && entities->is_array()) {
@@ -329,22 +330,18 @@ ge::World validateScene(const Json& data, const Path& root) {
     }
     ge::World world;
     world.loadJson(preview.dump());
-    world.meshes = std::make_shared<ge::MeshCache>(root);
-    if (!animated.empty()) {
-        auto& meshes = world.meshes;
-        for (auto& [id, playback] : animated) {
-            auto& entity = world.entities.at(id);
-            entity.animation = std::move(playback);
-            if (entity.mesh.empty()) continue;
-            try {
-                auto animator = meshes->create(entity.mesh);
-                if (animator) {
-                    animator->play(entity.animation);
-                    entity.animator = std::move(animator);
-                }
-            } catch (const std::runtime_error&) {
-                // Keep source asset paths available for the editor's missing-asset indicators.
-            }
+    world.meshes = cache ? cache : std::make_shared<ge::MeshCache>(root);
+    for (auto& [id, playback] : animated)
+        world.entities.at(id).animation = std::move(playback);
+    for (auto& [id, entity] : world.entities) {
+        if (entity.mesh.empty()) continue;
+        try {
+            // Even the bind pose needs the skin palette for rigid attachments.
+            entity.animator = world.meshes->create(entity.mesh);
+            if (entity.animator && !entity.animation.clip.empty())
+                entity.animator->play(entity.animation);
+        } catch (const std::runtime_error&) {
+            // Keep broken references editable and let the renderer show placeholders.
         }
     }
     return world;
@@ -435,7 +432,11 @@ bool Document::dirty() const {
 }
 
 ge::World Document::validate(const Json& next) const {
-    return validateScene(next, root);
+    return validateScene(next, root, world.meshes);
+}
+
+void Document::refreshAssets() {
+    world = validateScene(data, root);
 }
 
 void Document::apply(Json next, Selection selected) {

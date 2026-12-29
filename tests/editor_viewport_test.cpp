@@ -79,6 +79,21 @@ void interaction(const Path& game) {
     doc.undo();
     check(doc.data == original, "undo reverts a complete scale drag in one step");
 
+    auto rotated = original;
+    rotated["entities"][0]["rotation"] = {0, 90, 0};
+    doc.apply(rotated, {{Kind::Entity, 0}, {Kind::Entity, 1}});
+    // Primary local Y points along negative world X (down on screen).
+    mouse(WM_LBUTTONDOWN, 300, 350, MK_LBUTTON);
+    mouse(WM_LBUTTONUP, 300, 420);
+    check(closeVector(doc.world.entities.at(1).size, {1, 2, 1}) &&
+          closeVector(doc.world.entities.at(2).size, {2, 1, 1}) &&
+          closeVector(doc.world.entities.at(1).position, {-4, 0, 0}) &&
+          closeVector(doc.world.entities.at(2).position, {4, 0, 0}),
+          "rotated scale handle must scale group spacing and both boxes along the displayed axis");
+    doc.undo();
+    check(doc.data == rotated, "rotated group scale is one undo step");
+    doc.undo();
+
     view.setTool(4);
     view.setSnap(1, 15);
     mouse(WM_LBUTTONDOWN, 370, 370, MK_LBUTTON);

@@ -23,6 +23,7 @@ struct Document {
     void create(const Path& game);
     void save(const Path& target = {}, bool overwriteExternal = false);
     void setStartup();
+    void refreshAssets();
     bool dirty() const;
     void apply(Json next, Selection selected); // validated atomic edit, throws on error
     void undo();

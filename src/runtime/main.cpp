@@ -395,9 +395,10 @@ public:
         if (!config.multiplayer && (opts.start == Options::Host || opts.start == Options::Join))
             throw std::runtime_error("This game does not enable multiplayer");
         ctx.network = &net;
-        ctx.networkEnabled = config.multiplayer;
+        // Preview remains offline even after Game.changeScene releases the stdin snapshot.
+        ctx.networkEnabled = config.multiplayer && !opts.previewStdin;
         if (config.multiplayer) std::cout << std::unitbuf;
-        if (config.multiplayer) ctx.content = contentId(ctx.root);
+        if (ctx.networkEnabled) ctx.content = contentId(ctx.root);
         ctx.world.meshes = std::make_shared<MeshCache>(ctx.root);
         ctx.headless = opts.headless;
         ctx.seed = opts.seed;

@@ -180,14 +180,24 @@ void ring(Vec center, Vec u, Vec v, float radius, DrawSegment segment) {
 
 struct GizmoSegment { Vec a, b; int axis; };
 
-std::vector<GizmoSegment> gizmo(Vec pivot, float size, Tool tool) {
+std::vector<GizmoSegment> gizmo(Vec pivot, float size, Tool tool, const Document& doc) {
+    // Scale is stored before rotation. Use the first selected entity's local frame
+    // for both drawing and hit testing, including mixed selections.
+    Vec rotation{};
+    if (tool == Tool::Scale) {
+        for (auto ref : doc.selection) {
+            if (ref.kind != Kind::Entity) continue;
+            if (auto* object = entity(doc.world, ref.index)) rotation = object->rotation;
+            break;
+        }
+    }
     std::vector<GizmoSegment> segments;
     for (int i = 0; i < 3; ++i) {
         if (tool == Tool::Rotate) {
             ring(pivot, axes[(i + 1) % 3], axes[(i + 2) % 3], size,
                  [&](Vec a, Vec b) { segments.push_back({a, b, i}); });
         } else {
-            segments.push_back({pivot, pivot + axes[i] * size, i});
+            segments.push_back({pivot, pivot + visualRotation(axes[i], rotation) * size, i});
         }
     }
     return segments;
@@ -247,7 +257,7 @@ std::optional<float> viewport::rayBox(Vec origin, Vec direction, const ge::Entit
 struct Viewport::Impl {
     struct Transform {
         int axis = 0;
-        Vec pivot, screenAxis, start, rotationStart;
+        Vec pivot, screenAxis, start, rotationStart, direction;
         float size = 1, amount = 0;
         bool onPlane = false;
     };
@@ -257,7 +267,8 @@ struct Viewport::Impl {
     Hooks hooks;
     Path game, scene;
     std::unique_ptr<ge::Renderer> renderer;
-    std::map<std::string, std::optional<ge::Entity>> meshBounds;
+    std::shared_ptr<ge::MeshCache> assets;
+    std::map<std::pair<std::string, std::string>, std::optional<ge::Entity>> meshBounds;
     std::vector<std::string> warnings;
     std::string renderError;
     int width = 1, height = 1;
@@ -363,15 +374,30 @@ std::optional<Vec> Viewport::Impl::pivot(const ge::World& world) const {
 
 ge::Entity Viewport::Impl::visualBounds(const ge::Entity& object) {
     if (object.mesh.empty() || !doc->world.meshes) return object;
-    auto [found, inserted] = meshBounds.try_emplace(object.mesh);
+    auto [found, inserted] = meshBounds.try_emplace(std::make_pair(object.mesh, object.animation.clip));
     if (inserted) {
         try {
             const auto mesh = doc->world.meshes->get(object.mesh);
             const float limit = std::numeric_limits<float>::max();
             Vec low{limit, limit, limit}, high{-limit, -limit, -limit};
             for (const auto& primitive : mesh->primitives) {
-                for (const auto& vertex : primitive.vertices) {
-                    const Vec p = vertex.position;
+                const auto* palette = object.animator && primitive.skin >= 0
+                    ? &object.animator->palette(primitive.skin) : nullptr;
+                for (size_t i = 0; i < primitive.vertices.size(); ++i) {
+                    const Vec v = primitive.vertices[i].position;
+                    Vec p = v;
+                    if (palette) {
+                        // Match vsSkinned so picking and framing include socket offsets.
+                        const auto& blend = primitive.influences.at(i);
+                        p = {};
+                        for (size_t k = 0; k < 4; ++k) {
+                            if (blend.weights[k] <= 0) continue;
+                            const auto& m = palette->at(blend.joints[k]);
+                            p += Vec{m[0]*v.x + m[4]*v.y + m[8]*v.z + m[12],
+                                     m[1]*v.x + m[5]*v.y + m[9]*v.z + m[13],
+                                     m[2]*v.x + m[6]*v.y + m[10]*v.z + m[14]} * blend.weights[k];
+                        }
+                    }
                     low = {std::min(low.x, p.x), std::min(low.y, p.y), std::min(low.z, p.z)};
                     high = {std::max(high.x, p.x), std::max(high.y, p.y), std::max(high.z, p.z)};
                 }
@@ -462,7 +488,10 @@ void Viewport::Impl::refresh() {
     const bool editing = gesture == Gesture::Transform || gesture == Gesture::Footprint || gesture == Gesture::Height;
     if (editing && (sceneChanged || gestureData != doc->data ||
                     (gesture == Gesture::Transform && gestureSelection != doc->selection))) cancel();
-    if (gameChanged) {
+    // A new document or explicit Refresh replaces the cache. Ordinary edits reuse it.
+    if (gameChanged || assets != doc->world.meshes) {
+        cancel();
+        assets = doc->world.meshes;
         renderer.reset();
         meshBounds.clear();
         renderError.clear();
@@ -565,7 +594,7 @@ void Viewport::Impl::drawGizmo(Wire& wire, const ge::World& world) const {
     if (tool != Tool::Translate && tool != Tool::Rotate && tool != Tool::Scale) return;
     const auto center = pivot(world);
     if (!center) return;
-    for (const auto& segment : gizmo(*center, gizmoSize(*center), tool)) {
+    for (const auto& segment : gizmo(*center, gizmoSize(*center), tool, *doc)) {
         const Vec a = wire.project(segment.a), b = wire.project(segment.b);
         if (a.z < nearDepth || b.z < nearDepth) continue;
         const Vec span = pixel(b - a);
@@ -691,7 +720,7 @@ bool Viewport::Impl::beginTransform(Vec p) {
     float best = 8;
     std::optional<GizmoSegment> hit;
     Vec screenAxis;
-    for (const auto& segment : gizmo(*center, size, tool)) {
+    for (const auto& segment : gizmo(*center, size, tool, *doc)) {
         const Vec a = ge::project(camera, segment.a, width, height);
         const Vec b = ge::project(camera, segment.b, width, height);
         const Vec axis = pixel(b - a);
@@ -707,6 +736,7 @@ bool Viewport::Impl::beginTransform(Vec p) {
     if (!hit) return false;
     transform = {};
     transform.axis = hit->axis;
+    transform.direction = tool == Tool::Scale ? (hit->b - hit->a).normalized() : axes[hit->axis];
     transform.pivot = *center;
     transform.start = p;
     transform.screenAxis = screenAxis;
@@ -728,7 +758,7 @@ bool Viewport::Impl::beginTransform(Vec p) {
 }
 
 void Viewport::Impl::previewTransform(Vec p) {
-    const Vec axis = axes[transform.axis];
+    const Vec axis = transform.direction;
     const Vec pixelDelta = pixel(p - transform.start);
     const float along = pixelDelta.dot(transform.screenAxis.normalized());
     float amount;
@@ -753,11 +783,10 @@ void Viewport::Impl::previewTransform(Vec p) {
         return;
     }
     preview = doc->world;
-    const Vec scale = Vec{1, 1, 1} + axis * amount;
     const auto transformPosition = [&](Vec point) {
         if (tool == Tool::Translate) return point + axis * amount;
         if (tool == Tool::Rotate) return viewport::rotateAround(point, transform.pivot, axis, amount);
-        return viewport::scaleAround(point, transform.pivot, scale);
+        return point + axis * (amount * (point - transform.pivot).dot(axis));
     };
     for (const Ref ref : doc->selection) {
         const auto before = position(doc->world, ref);
@@ -768,7 +797,19 @@ void Viewport::Impl::previewTransform(Vec p) {
             auto& object = preview->entities.at(static_cast<ge::Id>(ref.index + 1));
             object.position = after;
             if (tool == Tool::Rotate) object.rotation = combineRotation(object.rotation, axis, amount);
-            if (tool == Tool::Scale) object.size = viewport::scaleAround(object.size, {}, scale);
+            if (tool == Tool::Scale) {
+                // Differently oriented group members cannot store shear. Preserve
+                // rotation and use the lengths of their scaled local basis vectors.
+                const auto stretch = [&](Vec local) {
+                    const Vec basis = visualRotation(local, object.rotation);
+                    const float alignment = std::abs(axis.dot(basis));
+                    if (alignment < 1e-6f) return 1.0f;
+                    if (alignment > 1 - 1e-6f) return 1 + amount;
+                    return (basis + axis * (amount * basis.dot(axis))).length();
+                };
+                object.size = viewport::scaleAround(object.size, {},
+                    {stretch(axes[0]), stretch(axes[1]), stretch(axes[2])});
+            }
             break;
         }
         case Kind::Camera: {
