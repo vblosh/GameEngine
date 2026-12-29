@@ -255,8 +255,10 @@ class Session {
     void start(Options::Start mode, uint16_t port, const std::string& address) {
         if (mode == Options::Join) {
             net.join(address, port, ctx.content);
-            menu.connecting(address + ":" + std::to_string(port));
-            screen = Screen::Connecting;
+            if (config.menu) {
+                menu.connecting(address + ":" + std::to_string(port));
+                screen = Screen::Connecting;
+            }
             return;
         }
         if (mode == Options::Host) {
@@ -270,16 +272,16 @@ class Session {
         if (mode == Options::Host) std::cout << "NET_HOST port=" << net.port() << std::endl;
     }
 
-    void menuInput() {
+    void menuInput(const Input& input) {
         using Action = Menu::Action;
         if (screen == Screen::Play) {
-            if (net.mode() != Mode::Offline && config.menu && ctx.input.pressed.contains("escape")) {
+            if (net.mode() != Mode::Offline && config.menu && input.pressed.contains("escape")) {
                 screen = Screen::Pause;
                 menu.pause(net.mode() == Mode::Hosting);
             }
             return;
         }
-        auto action = menu.update(ctx.input);
+        auto action = menu.update(input);
         try {
             switch (action) {
             case Action::Offline: start(Options::Offline, 0, {}); break;
@@ -311,7 +313,7 @@ class Session {
             case Kind::Disconnected:
                 std::cout << "NET_DISCONNECTED " << message.data << std::endl;
                 if (scripts) scripts->networkMessage(message);
-                if (config.menu && interactive()) back(message.data);
+                if (config.menu && interactive() && !opts.frames) back(message.data);
                 else if (opts.start == Options::Join) throw std::runtime_error(message.data);
                 return;
             case Kind::Joined: std::cout << "NET_JOIN slot=" << message.slot << std::endl; break;
@@ -385,11 +387,15 @@ public:
         auto last = Clock::now();
         double backlog = tick;
         unsigned frame = 0;
+        // The renderer needs the physical held state across polls. Scripts see
+        // only gameplay input, including in OnDraw between simulation ticks.
+        Input raw = ctx.input;
+        bool suppressMenuClick = false;
         size_t updateCommands = ctx.ui.size();
         while (!ctx.quit && (!opts.frames || frame < opts.frames)) {
             if (interactive()) {
-                ctx.input.pointer = screen != Screen::Play;
-                if (!renderer.poll(ctx.input)) break;
+                raw.pointer = screen != Screen::Play;
+                if (!renderer.poll(raw)) break;
             }
             if (!interactive() && net.mode() == Mode::Offline) backlog = tick;
             else {
@@ -403,24 +409,34 @@ public:
             }
             while (backlog >= tick && !ctx.quit && (!opts.frames || frame < opts.frames)) {
                 if (ctx.networkEnabled) receive(); // continue processing graceful leave acknowledgements
-                if (scripts) replay.apply(ctx.input, frame);
-                bool wasMenu = screen != Screen::Play;
-                if (interactive() && config.menu) menuInput();
-                if (!interactive() && net.mode() != Mode::Offline && ctx.input.pressed.contains("escape"))
+                if (scripts) replay.apply(raw, frame);
+                const bool wasMenu = screen != Screen::Play;
+                if (wasMenu && raw.pressed.contains("mouse1")) suppressMenuClick = true;
+                if (interactive() && config.menu) menuInput(raw);
+                if (!interactive() && net.mode() != Mode::Offline && raw.pressed.contains("escape"))
                     ctx.quit = true;
-                std::set<std::string> held;
                 if (wasMenu || screen != Screen::Play) {
                     // Simulation continues while a network participant is in the menu.
-                    held.swap(ctx.input.down);
-                    ctx.input.pressed.clear();
-                    ctx.input.released.clear();
-                    ctx.input.dx = ctx.input.dy = 0;
+                    ctx.input = {};
+                    ctx.input.width = raw.width;
+                    ctx.input.height = raw.height;
+                } else {
+                    ctx.input = raw;
+                    if (suppressMenuClick) {
+                        ctx.input.down.erase("mouse1");
+                        ctx.input.pressed.erase("mouse1");
+                        ctx.input.released.erase("mouse1");
+                    }
                 }
+                if (!raw.down.contains("mouse1")) suppressMenuClick = false;
+                raw.pressed.clear();
+                raw.released.clear();
+                raw.text.clear();
+                raw.dx = raw.dy = 0;
                 if (scripts) {
                     update();
                     ++frame;
                 } else ctx.ui.clear();
-                if (!held.empty()) held.swap(ctx.input.down);
                 ctx.input.pressed.clear();
                 ctx.input.released.clear();
                 ctx.input.text.clear();

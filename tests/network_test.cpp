@@ -57,6 +57,31 @@ void connect(Endpoint& host, Endpoint& client, int slot) {
     host.poll();
 }
 
+void cancelledJoin() {
+    Endpoint host, cancelled, first, second, third;
+    host.net.host(0, 42);
+    // Let the host issue its offer without letting the client read or confirm it.
+    cancelled.net.join("127.0.0.1", host.net.port(), 42);
+    for (int i = 0; i < 10; ++i) {
+        host.poll();
+        std::this_thread::sleep_for(2ms);
+    }
+    check(!host.saw(Kind::Joined) && !host.net.players()[1], "initial offer displaced a bot");
+    cancelled.net.leave();
+    host.poll();
+    cancelled.net.join("127.0.0.1", host.net.port(), 42);
+    cancelled.net.leave();
+    for (int i = 0; i < 10; ++i) {
+        host.poll();
+        std::this_thread::sleep_for(2ms);
+    }
+    check(!host.saw(Kind::Joined) && !host.saw(Kind::Left) && !host.net.players()[1],
+          "unconfirmed connection displaced a bot");
+    connect(host, first, 2);
+    connect(host, second, 3);
+    connect(host, third, 4);
+}
+
 void loopback() {
     Endpoint host, client, second, third, rejected;
     host.net.host(0, 42);
@@ -193,6 +218,7 @@ void malformedDatagrams() {
 
 int main() {
     try {
+        cancelledJoin();
         loopback();
         malformedDatagrams();
         timeout();

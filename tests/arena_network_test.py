@@ -184,6 +184,96 @@ return {
 """
 
 
+STALL = r"""
+local sent, tick = 0, 0
+Network = {
+    mode = function() return "client" end,
+    localPlayer = function() return 2 end,
+    players = function() return {true, true, false, false} end,
+    sendInput = function() sent = sent + 1 return sent end,
+}
+local arena, wire = require("arena"), require("arena_wire")
+local data = ("@SNAPSHOT@"):gsub("..", function(pair) return string.char(tonumber(pair, 16)) end)
+local state = wire.readSnapshot(data)
+local me = state.actors[2]
+me.position = {x=0, y=0, z=20}
+me.velocity = {x=8.2, y=0, z=0}
+me.angle = 0
+Input.down = function(key) return key == "w" or key == "shift" end
+return {
+    OnStart = function()
+        arena.OnStart()
+        arena.OnLoadSnapshot(wire.packSnapshot(state), 0)
+    end,
+    OnUpdate = function(dt)
+        if tick > 0 and tick % 3 == 0 then
+            local id = World.find("fighter-VANTA")
+            state.now = state.now + 3 * dt
+            me.position = Entity.position(id)
+            me.position.x = 8.2 * dt * tick
+            me.velocity = Entity.velocity(id)
+            local ack = tick <= 15 and math.min(tick, @LAST_ACK@) or tick
+            arena.OnLoadSnapshot(wire.packSnapshot(state), ack)
+            local drift = Entity.position(id).x - me.position.x
+            assert(math.abs(drift) < 0.001, "sprint drift at tick "..tick..": "..drift)
+        end
+        if tick == 18 then
+            state.now = state.now + dt
+            me.deaths, me.flags, me.hp = 1, wire.human, 0
+            arena.OnLoadSnapshot(wire.packSnapshot(state), 18)
+        end
+        arena.OnUpdate(dt)
+        tick = tick + 1
+        if tick == 21 then
+            assert(sent == 18, "dead client issued commands for next life")
+            print("stalled input passed")
+        end
+    end,
+}
+"""
+
+RESPAWN = r"""
+Network = {
+    mode = function() return "host" end,
+    localPlayer = function() return 1 end,
+    players = function() return {true, true, true, true} end,
+    sendEvent = function() end,
+}
+local arena, wire = require("arena"), require("arena_wire")
+local raycast = Physics.raycast
+local dead, checked, tick = false, false, 0
+Input.down = function(key) return key == "mouse1" and not dead end
+Physics.raycast = function(p, direction, range, ignore)
+    if range == 56 then
+        local victim = World.find("fighter-VANTA")
+        return {entity=victim, position=Entity.position(victim)}
+    end
+    return raycast(p, direction, range, ignore)
+end
+return {
+    OnStart = arena.OnStart,
+    OnUpdate = function(dt)
+        tick = tick + 1
+        if dead and not checked then
+            arena.OnNetworkInput(2, wire.packInput{buttons=0, yaw=123, pitch=30,
+                jump=0, pulse=0, orb=0, life=1}, tick)
+        end
+        arena.OnUpdate(dt)
+        local actor = wire.readSnapshot(arena.OnSaveSnapshot()).actors[2]
+        if actor.hp == 0 then dead = true
+        elseif dead and not checked then
+            local p = actor.position
+            local expected = math.deg(math.atan(-p.y,-p.x))
+            assert(math.abs((actor.angle - expected + 180) % 360 - 180) < 0.01 and actor.pitch == 0,
+                "respawn facing "..actor.angle.." instead of "..expected)
+            checked = true
+            print("respawn direction passed")
+        end
+    end,
+}
+"""
+
+
 def run(exe, game, probe, frames, marker):
     (game / "probe.lua").write_text(probe, encoding="utf-8")
     match = subprocess.run(
@@ -213,3 +303,9 @@ with tempfile.TemporaryDirectory(prefix="Arena network ") as folder:
     client = CLIENT.replace("@SNAPSHOT@", encoded(host, "SNAPSHOT")).replace("@EVENT@", encoded(host, "EVENT"))
     print("\n".join(line for line in host.splitlines() if not line.startswith(("SNAPSHOT ", "EVENT "))))
     print(run(exe, game, client, 4, "Arena client probe passed").strip())
+    print(run(exe, game, RESPAWN, 240, "respawn direction passed").strip())
+    stall = STALL.replace("@SNAPSHOT@", encoded(host, "SNAPSHOT"))
+    # Lose input exactly on a snapshot boundary, then one tick after the boundary.
+    for last_ack in (3, 4):
+        probe = stall.replace("@LAST_ACK@", str(last_ack))
+        print(run(exe, game, probe, 21, "stalled input passed").strip())

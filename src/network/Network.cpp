@@ -32,7 +32,8 @@ constexpr auto retryInterval = 100ms;
 constexpr auto peerTimeout = 5s;
 
 enum class Type : uint8_t {
-    Join = 1, Accept, Reject, Heartbeat, Input, Snapshot, Reliable, ReliableAck, Restart, RestartAck, Leave, LeaveAck
+    Join = 1, Accept, Reject, Heartbeat, Input, Snapshot, Reliable, ReliableAck, Restart, RestartAck, Leave, LeaveAck,
+    Cancel
 };
 enum class Rejection : uint8_t { Protocol = 1, Content, Full };
 
@@ -296,7 +297,8 @@ struct Network::Impl {
         writer.put(peer.nonce, 8);
         writer.put(static_cast<uint8_t>(slot), 1);
         writer.put(rosterVersion, 4);
-        writer.put(roster, 1);
+        // Only the joining client sees its provisional slot until it replies.
+        writer.put(roster | (1 << (slot - 1)), 1);
         socket.send(peer.address, writer.data);
     }
 
@@ -326,9 +328,7 @@ struct Network::Impl {
         peer.nonce = nonce;
         peer.connection = token();
         peer.lastHeard = now;
-        changeHostRoster(static_cast<uint8_t>(roster | (1 << (free + 1))));
         accept(peer, static_cast<int>(free) + 2);
-        note(Kind::Joined, static_cast<int>(free) + 2);
     }
 
     void handleAnswer(Type type, const sockaddr_in& address, Reader reader, Time now) {
@@ -367,6 +367,10 @@ struct Network::Impl {
 
     void removeClient(size_t index, Time now) {
         auto& peer = clients[index];
+        if (!peer.confirmed) {
+            peer = {};
+            return;
+        }
         departed[nextDeparted++ % departed.size()] = {peer.address, peer.connection, now + peerTimeout};
         peer = {};
         changeHostRoster(static_cast<uint8_t>(roster & ~(1 << (index + 1))));
@@ -431,10 +435,18 @@ struct Network::Impl {
         if (!reader.data.starts_with("GEN1")) return;
         reader.data.remove_prefix(4);
         uint8_t tag = 0;
-        if (!reader.get(tag) || tag < static_cast<uint8_t>(Type::Join) || tag > static_cast<uint8_t>(Type::LeaveAck)) return;
+        if (!reader.get(tag) || tag < static_cast<uint8_t>(Type::Join) || tag > static_cast<uint8_t>(Type::Cancel)) return;
         const auto type = static_cast<Type>(tag);
         if (mode == Mode::Connecting) return handleAnswer(type, address, reader, now);
         if (type == Type::Join && mode == Mode::Hosting) return handleJoin(address, reader, now);
+        if (type == Type::Cancel && mode == Mode::Hosting) {
+            uint64_t nonce = 0;
+            if (!reader.get(nonce) || !nonce || !reader.data.empty()) return;
+            for (auto& pending : clients)
+                if (!pending.confirmed && pending.nonce == nonce && sameAddress(pending.address, address))
+                    pending = {};
+            return;
+        }
 
         uint64_t sessionId = 0, connection = 0;
         uint32_t packetEpoch = 0;
@@ -533,6 +545,10 @@ struct Network::Impl {
         default:
             return;
         }
+        if (hosting && !peer->confirmed) {
+            changeHostRoster(static_cast<uint8_t>(roster | (1 << (slot - 1))));
+            note(Kind::Joined, slot);
+        }
         peer->confirmed = true;
         peer->lastHeard = now;
     }
@@ -618,6 +634,10 @@ struct Network::Impl {
                 if (peer.connection) closing.push_back({peer.address, peer.connection});
         } else if (mode == Mode::Client) {
             closing.push_back({host.address, host.connection});
+        } else if (mode == Mode::Connecting) {
+            Writer cancel(Type::Cancel);
+            cancel.put(host.nonce, 8);
+            for (int i = 0; i < 3; ++i) socket.send(host.address, cancel.data);
         }
         if (closing.empty()) socket.close();
         else {
@@ -759,7 +779,7 @@ uint32_t Network::sendInput(const std::string& data) {
 
 void Network::sendEvent(const std::string& data) {
     if (p->mode != Mode::Hosting || data.size() > eventLimit) return;
-    for (auto& peer : p->clients) if (peer.connection) peer.queue(data);
+    for (auto& peer : p->clients) if (peer.confirmed) peer.queue(data);
 }
 
 void Network::snapshot(const std::string& data) {

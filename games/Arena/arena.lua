@@ -147,6 +147,7 @@ end
 
 local function respawn(actor)
     local position = bestSpawn(actor)
+    actor.command = nil
     spawnBody(actor, position, true)
     actorById[actor.body] = actor
     actor.hp, actor.cells, actor.orbs = rules.maxHealth, 48, 4
@@ -638,9 +639,9 @@ end
 
 local function clientUpdate(dt)
     recordPrediction()
-    if serverTime and not winner then
-        local command = player.body and localControls() or idleControls(player)
-        if player.body then moveHuman(player, command, dt) end
+    if serverTime and player.body and not winner then
+        local command = localControls()
+        moveHuman(player, command, dt)
         for _, action in ipairs(inputActions) do
             if command[action] then clientInput[action] = (clientInput[action] + 1) & 0xffffffff end
             command[action] = clientInput[action]
@@ -872,7 +873,7 @@ end
 local function networkInput(slot, data, seq)
     if mode ~= "host" or type(slot) ~= "number" or slot % 1 ~= 0 or slot < 2 or slot > 4 then return end
     local actor = actors[slot]
-    if not actor.human then return end
+    if not actor.human or not actor.body then return end
     if data == nil then
         actor.command = nil
         return
@@ -910,8 +911,20 @@ local function saveSnapshot()
     return wire.packSnapshot(state)
 end
 
-local function reconcile(update, ack)
+local function reconcile(update, ack, snapshotTime)
     recordPrediction()
+    -- One command is predicted per 60 Hz tick. The host can keep stepping
+    -- the last command between packets, so its sequence alone is not a clock.
+    if lastSent and ack and ack > 0 then
+        if player.coveredSeq then
+            local elapsed = math.floor((snapshotTime - serverTime) * 60 + 0.5)
+            local covered = player.coveredSeq + elapsed
+            -- A partial acknowledgement can also trail the simulated tick.
+            -- Only use a history entry when that tick has actually run locally.
+            if covered <= lastSent then ack = math.max(ack, covered) end
+        end
+        player.coveredSeq = ack
+    end
     local current = Entity.position(player.body)
     local sample = math.type(ack) == "integer" and prediction[ack % 256]
     if not sample or sample.seq ~= ack then
@@ -942,7 +955,7 @@ local function reconcile(update, ack)
     end
 end
 
-local function updateReplica(actor, update, ack, matchEnded)
+local function updateReplica(actor, update, ack, matchEnded, snapshotTime)
     local changedLife = actor.deaths ~= update.deaths
     actor.human = update.flags & wire.human ~= 0
     actor.hp, actor.cells, actor.orbs = update.hp, update.cells, update.orbs
@@ -983,6 +996,7 @@ local function updateReplica(actor, update, ack, matchEnded)
     if actor == player then
         if arrived then
             yaw, pitch = update.angle % 360, clamp(update.pitch, -83, 83)
+            player.coveredSeq = nil
             kick, damageFlash, hitFlash = 0, 0, 0
             prediction, lastSent = {}, nil
         end
@@ -990,7 +1004,7 @@ local function updateReplica(actor, update, ack, matchEnded)
             Entity.setPosition(actor.body, update.position)
             Entity.setVelocity(actor.body, matchEnded and zero or update.velocity)
         else
-            reconcile(update, ack)
+            reconcile(update, ack, snapshotTime)
         end
     else
         actor.facingFrom = actor.angle
@@ -1010,7 +1024,7 @@ local function loadSnapshot(data, ack)
     local nextWinner = actors[state.winner]
     if nextWinner and not winner then sound("victory", 0.8) end
     winner = nextWinner
-    for i, update in ipairs(state.actors) do updateReplica(actors[i], update, ack, winner ~= nil) end
+    for i, update in ipairs(state.actors) do updateReplica(actors[i], update, ack, winner ~= nil, state.now) end
     for i, pickup in ipairs(pickupOrder) do pickup.active = state.pickups & (1 << (i - 1)) ~= 0 end
     local visible = {}
     for _, projectile in ipairs(state.projectiles) do
