@@ -547,11 +547,16 @@ void Renderer::open(const Path& root, const std::string& title, int width, int h
 bool Renderer::poll(Input& input) {
     if (!p) return false;
     auto& surface = p->surface;
+    if (input.pointer) surface.setRelativeMouse(false);
     if (!p->offscreen && !surface.pollEvents()) return false;
-    surface.setRelativeMouse(surface.focused());
+    surface.setRelativeMouse(!input.pointer && surface.focused());
     const auto delta = surface.takeMouseDelta();
+    const auto position = surface.mousePosition();
     input.dx += static_cast<float>(delta.x);
     input.dy += static_cast<float>(delta.y);
+    input.mouseX = static_cast<float>(position.x);
+    input.mouseY = static_cast<float>(position.y);
+    input.text += surface.takeText();
     input.width = static_cast<int>(surface.width());
     input.height = static_cast<int>(surface.height());
     auto previous = std::move(input.down);

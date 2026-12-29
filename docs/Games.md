@@ -4,7 +4,7 @@ Run these commands from the packaged engine directory. Each game has a `game.jso
 
 ## Relay Arena
 
-Fight three AI opponents in a four-way free-for-all around a reactor. First to eight frags wins. You respawn automatically, and opponents fight each other while you are down. Teal crosses restore integrity. Amber caches refill both weapons. Pickups return after ten seconds.
+Fight three opponents in a four-way free-for-all around a reactor. Choose **Single Player** for three bots or [host or join a network game](Multiplayer.md) with up to three friends. First to eight frags wins. You respawn automatically, and opponents fight each other while you are down. Teal crosses restore integrity. Amber caches refill both weapons. Pickups return after ten seconds.
 
 ```powershell
 .\GameEngine.exe --game games/Arena
@@ -19,11 +19,11 @@ Fight three AI opponents in a four-way free-for-all around a reactor. First to e
 | Left mouse | Fire a pulse that hits instantly |
 | Right mouse | Launch an arc orb with splash damage |
 | Tab | Hold to see frags and deaths |
-| R | Restart the match |
-| Enter | Start a new match from the results |
-| Escape | Quit |
+| R | Restart the match (offline or host) |
+| Enter | Start a new match from the results (offline or host) |
+| Escape | Quit offline or open the live match menu online |
 
-In headless mode, an AI controls PILOT using the same weapons, movement and pickups. The game exits at the frag limit and emits a `MATCH_COMPLETE` line containing the winner and gameplay counters. Use a fixed seed to repeat a match.
+In offline headless mode, an AI controls PILOT using the same weapons, movement and pickups. The game exits at the frag limit and emits a `MATCH_COMPLETE` line containing the winner and gameplay counters. Use a fixed seed to repeat a match.
 
 ```powershell
 .\GameEngine.exe --game games/Arena --headless --seed 42 --frames 36000

@@ -40,6 +40,8 @@ public:
     bool key(unsigned virtualKey) const;
     bool takePress(unsigned virtualKey);
     POINT takeMouseDelta();
+    POINT mousePosition() const;
+    std::string takeText();
     bool focused() const;
     void setRelativeMouse(bool enabled);
     void beginFrame(const float clear[4]);
@@ -70,6 +72,7 @@ private:
     std::array<bool, 256> keys_{};
     std::array<bool, 256> presses_{};
     POINT mouseDelta_{};
+    std::string text_;
     std::unordered_map<HANDLE, POINT> absoluteMousePositions_;
 
     ComPtr<ID3D11Device> device_;

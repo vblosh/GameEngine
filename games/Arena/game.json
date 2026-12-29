@@ -1,4 +1,6 @@
 {
+  "multiplayer": true,
+  "menu": true,
   "name": "Relay Arena",
   "width": 1280,
   "height": 720,

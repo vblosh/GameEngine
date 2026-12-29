@@ -23,12 +23,16 @@ local gaitSpeed = {
     Walk = 1.06, Run = 6.24, Left = 2.03, Right = 2.03, Backward = 2.45,
     ForwardLeft = 2.46, ForwardRight = 2.46, BackwardLeft = 2.46, BackwardRight = 2.46,
 }
+local wire = require("arena_wire")
 local upperBody = {root = "Spine", fade = 0.05}
+local inputActions = {"jump", "pulse", "orb"}
 local spawnPoints, pickups, actors, actorById, projectiles
 local winner, lastFrag, now, player, runBot, ambient, totals, effects
 local yaw, pitch, kick, muzzle, hitFlash, damageFlash, motion, walkBlend
+local mode, pickupOrder, serverTime, clientInput, prediction, lastSent, replicatedOrbs
 
 local function v(x, y, z) return {x = x, y = y, z = z} end
+local zero = v(0, 0, 0)
 local function add(a, b) return v(a.x + b.x, a.y + b.y, a.z + b.z) end
 local function sub(a, b) return v(a.x - b.x, a.y - b.y, a.z - b.z) end
 local function mul(a, k) return v(a.x * k, a.y * k, a.z * k) end
@@ -69,9 +73,10 @@ local function playMotion(actor, clip, loop, speed, fade)
     end
 end
 
-local function animateActor(actor)
+local function animateActor(actor, grounded)
     local velocity = Entity.velocity(actor.body)
-    if not Physics.grounded(actor.body) then
+    if grounded == nil then grounded = Physics.grounded(actor.body) end
+    if not grounded then
         if velocity.z > 0.1 then
             actor.airborne = true
             playMotion(actor, "Jump", false, 1, 0.08)
@@ -126,12 +131,23 @@ local function bestSpawn(actor)
     return best
 end
 
-local function respawn(actor)
-    local position = bestSpawn(actor)
+local function spawnBody(actor, position, dynamic)
     actor.body = World.spawn{
         name = "fighter-" .. actor.name, position = position, size = rules.body,
-        dynamic = true, gravity = rules.gravity, solid = true, visible = false,
+        dynamic = dynamic, gravity = rules.gravity, solid = dynamic, visible = false,
     }
+end
+
+local function publish(kind, actor, other, point, target)
+    if mode == "host" then
+        Network.sendEvent(wire.packEvent(kind, actor and actor.spawn or 0, other and other.spawn or 0,
+            point, target or zero))
+    end
+end
+
+local function respawn(actor)
+    local position = bestSpawn(actor)
+    spawnBody(actor, position, true)
     actorById[actor.body] = actor
     actor.hp, actor.cells, actor.orbs = rules.maxHealth, 48, 4
     actor.cooldown, actor.invulnerable = now + 0.4, now + 0.8
@@ -139,6 +155,7 @@ local function respawn(actor)
     actor.target, actor.goal = nil, nil
     actor.strafe = math.random(0, 1) == 0 and -1 or 1
     actor.angle = math.deg(math.atan(-position.y, -position.x))
+    actor.pitch = 0
     if actor.visual then
         actor.clip, actor.airborne, actor.corpse = nil, false, nil
         playMotion(actor, "Idle", true, 1, 0)
@@ -152,6 +169,7 @@ local function respawn(actor)
     if now > 0 then
         totals.respawns = totals.respawns + 1
         sound("respawn", actor == player and 0.55 or 0.32, position)
+        publish(wire.respawn, actor, nil, position)
     end
 end
 
@@ -161,10 +179,10 @@ local function makeEffect(name, position, size, color, ttl)
     return id
 end
 
-local function fireVisual(actor, clip, direction, tint)
+local function fireVisual(actor, clip, direction, tint, position)
     if not actor.visual then return nil end
     local angle = math.deg(math.atan(direction.y, direction.x))
-    paintActor(actor, Entity.position(actor.body), angle)
+    paintActor(actor, position or Entity.position(actor.body), angle)
     Animation.overlay(actor.visual, clip, upperBody)
     local point = Animation.bonePosition(actor.visual, "Muzzle")
     local flash = makeEffect("bot-muzzle-flash", point, {0.23, 0.13, 0.13}, tint, 0.055)
@@ -174,15 +192,15 @@ end
 
 local function updateCorpse(actor, dt)
     local corpse = actor.corpse
-    if Animation.finished(actor.visual) then
-        Entity.setVisible(actor.visual, false)
+    if (actor.visual and Animation.finished(actor.visual)) or (not actor.visual and now >= actor.respawn) then
+        if actor.visual then Entity.setVisible(actor.visual, false) end
         actor.corpse = nil
         return
     end
     if corpse.velocity > 0 or corpse.position.z > corpse.floor then
         corpse.velocity = corpse.velocity - rules.gravity * dt
         corpse.position.z = math.max(corpse.floor, corpse.position.z + corpse.velocity * dt)
-        paintActor(actor, corpse.position, actor.angle)
+        if actor.visual then paintActor(actor, corpse.position, actor.angle) end
     end
 end
 
@@ -192,6 +210,12 @@ local function endMatch(actor)
         if fighter.body then
             Physics.move(fighter.body, v(0, 0, 0))
             if fighter.visual then playMotion(fighter, "Idle", true, 1, 0.15) end
+        end
+    end
+    if mode == "host" then
+        for id in pairs(projectiles) do
+            World.destroy(id)
+            projectiles[id] = nil
         end
     end
     sound("victory", 0.8)
@@ -213,22 +237,26 @@ local function damage(actor, amount, attacker)
         sound("impact", 0.32)
     end
     if actor.hp > 0 then
+        publish(wire.damage, actor, attacker, Entity.position(actor.body))
         if actor.visual then Animation.overlay(actor.visual, "Hit", upperBody) end
         return
     end
 
     local position = Entity.position(actor.body)
-    local verticalSpeed = actor.visual and Entity.velocity(actor.body).z
+    local verticalSpeed = Entity.velocity(actor.body).z
     actorById[actor.body] = nil
     World.destroy(actor.body)
     actor.body = nil
-    actor.deathTime = now
+    actor.deathPosition = position
     actor.respawn = now + 1.65
     actor.deaths = actor.deaths + 1
-    if actor.visual then
+    -- The first-person host also has a third-person model on every client.
+    if actor.visual or mode == "host" then
         local support = Physics.raycast(position, v(0, 0, -1), 50)
         local floor = support and math.min(position.z, support.position.z + halfBodyHeight) or -math.huge
         actor.corpse = {position = position, velocity = verticalSpeed, floor = floor}
+    end
+    if actor.visual then
         paintActor(actor, position, actor.angle)
         Animation.stop(actor.visual)
         playMotion(actor, "Death", false, 1, 0)
@@ -237,22 +265,18 @@ local function damage(actor, amount, attacker)
     else
         makeEffect("fighter-discharge", position, {0.95, 0.95, 1.2}, actor.color, 0.19)
     end
+    publish(wire.death, actor, attacker, position)
     if attacker and attacker ~= actor then
         attacker.score = attacker.score + 1
         totals.kills = totals.kills + 1
-        lastFrag = {text = attacker.name .. " > " .. actor.name, time = now, color = attacker.color}
+        lastFrag = {text = attacker.name .. " > " .. actor.name, time = now, color = attacker.color,
+            killer = attacker.spawn, victim = actor.spawn}
         if attacker.score == rules.fragLimit then endMatch(attacker) end
     end
 end
 
-local function firePulse(actor, direction)
-    if actor.cells < 1 then return false end
-    actor.cells = actor.cells - 1
-    actor.cooldown = now + (actor == player and 0.24 or 0.39)
-    totals.pulse = totals.pulse + 1
-    local origin = eyes(actor)
-    local hit = Physics.raycast(origin, direction, 56, actor.body)
-    local point = hit and hit.position or add(origin, mul(direction, 52))
+local function pulseEffects(actor, origin, point, direction, hit, remote)
+    local position = remote and sub(origin, v(0, 0, rules.eye)) or nil
     local span = length(sub(point, origin))
     sound("pulse", actor == player and 0.54 or 0.22, origin)
     if actor == player then kick, muzzle = 13, 0.07 end
@@ -260,7 +284,7 @@ local function firePulse(actor, direction)
     local start = actor == player and 0.72 or 0.55
     local cross = v(-direction.y, direction.x, 0)
     local offset = add(mul(cross, actor == player and 0.23 or 0.15), v(0, 0, -0.18))
-    local muzzlePoint = fireVisual(actor, "FirePulse", direction, white)
+    local muzzlePoint = fireVisual(actor, "FirePulse", direction, white, position)
     local startPoint = muzzlePoint or add(add(origin, mul(direction, start)), offset)
     local trace = sub(point, startPoint)
     local beamLength = length(trace)
@@ -272,18 +296,34 @@ local function firePulse(actor, direction)
         local rise = math.deg(math.atan(trace.z, length(flat(trace))))
         Entity.setRotation(id, v(rise, angle, 0))
     end
-    if hit then
-        makeEffect("pulse-spark", point, {0.16, 0.16, 0.16}, white, 0.10)
-        local target = actorById[hit.entity]
-        if target then damage(target, rules.pulseDamage, actor) end
-    end
+    if hit then makeEffect("pulse-spark", point, {0.16, 0.16, 0.16}, white, 0.10) end
+end
+
+local function firePulse(actor, direction)
+    if actor.cells < 1 then return false end
+    actor.cells = actor.cells - 1
+    actor.cooldown = now + ((actor == player or actor.human) and 0.24 or 0.39)
+    totals.pulse = totals.pulse + 1
+    local origin = eyes(actor)
+    local hit = Physics.raycast(origin, direction, 56, actor.body)
+    local point = hit and hit.position or add(origin, mul(direction, 52))
+    pulseEffects(actor, origin, point, direction, hit)
+    publish(hit and wire.pulseHit or wire.pulse, actor, nil, origin, point)
+    local target = hit and actorById[hit.entity]
+    if target then damage(target, rules.pulseDamage, actor) end
     return true
+end
+
+local function orbEffects(actor, origin, direction, remote)
+    sound("orb", actor == player and 0.61 or 0.28, origin)
+    if actor == player then kick, muzzle = 24, 0.13 end
+    fireVisual(actor, "FireOrb", direction, amber, remote and sub(origin, v(0, 0, rules.eye)) or nil)
 end
 
 local function fireOrb(actor, direction)
     if actor.orbs < 1 then return false end
     actor.orbs = actor.orbs - 1
-    actor.cooldown = now + (actor == player and 0.72 or 1.18)
+    actor.cooldown = now + ((actor == player or actor.human) and 0.72 or 1.18)
     totals.orb = totals.orb + 1
     local origin = eyes(actor)
     local id = World.spawn{
@@ -292,10 +332,15 @@ local function fireOrb(actor, direction)
         velocity = mul(direction, 22),
     }
     projectiles[id] = {owner = actor, endTime = now + 2.4}
-    sound("orb", actor == player and 0.61 or 0.28, origin)
-    if actor == player then kick, muzzle = 24, 0.13 end
-    fireVisual(actor, "FireOrb", direction, amber)
+    orbEffects(actor, origin, direction)
+    publish(wire.orb, actor, nil, origin, direction)
     return true
+end
+
+local function burstEffects(position)
+    makeEffect("orb-burst", position, {0.67, 0.67, 0.67}, amber, 0.15)
+    makeEffect("orb-core", position, {0.28, 0.28, 0.87}, white, 0.10)
+    sound("burst", 0.36, position)
 end
 
 local function burst(id, direct)
@@ -304,9 +349,8 @@ local function burst(id, direct)
     local position = Entity.position(id)
     projectiles[id] = nil
     World.destroy(id)
-    makeEffect("orb-burst", position, {0.67, 0.67, 0.67}, amber, 0.15)
-    makeEffect("orb-core", position, {0.28, 0.28, 0.87}, white, 0.10)
-    sound("burst", 0.36, position)
+    burstEffects(position)
+    publish(wire.burst, nil, nil, position)
     for _, actor in ipairs(actors) do
         if actor.body and actor ~= projectile.owner then
             local delta = sub(Entity.position(actor.body), position)
@@ -340,6 +384,7 @@ local function addPickup(name, kind, color)
         part({0.55, 0.55, 0.11}, 0)
     end
     pickups[trigger] = pickup
+    pickupOrder[#pickupOrder + 1] = pickup
 end
 
 local function takePickup(actor, pickup)
@@ -356,9 +401,11 @@ local function takePickup(actor, pickup)
     totals.pickups = totals.pickups + 1
     for _, part in ipairs(pickup.parts) do Entity.setVisible(part.id, false) end
     sound("pickup", actor == player and 0.62 or 0.22, pickup.position)
+    publish(wire.pickup, actor, nil, pickup.position)
 end
 
 local function collision(a, b)
+    if mode == "client" then return end
     if projectiles[a] and not pickups[b] then burst(a, actorById[b]) end
     if projectiles[b] and not pickups[a] then burst(b, actorById[a]) end
     if actorById[a] and pickups[b] then takePickup(actorById[a], pickups[b]) end
@@ -480,59 +527,80 @@ local function botMove(actor, dt)
     end
     local speed = sees and rules.botCombatSpeed or rules.botPursuitSpeed
     Physics.move(actor.body, mul(movement, speed))
+    actor.pitch = math.deg(math.asin(clamp(facing.z, -1, 1)))
     if actor == player then
-        yaw, pitch = actor.angle, math.deg(math.asin(clamp(facing.z, -1, 1)))
+        yaw, pitch = actor.angle, actor.pitch
         walkBlend = length(movement) * 0.88
     end
 end
 
-local function playerMove(dt)
+local function localControls()
     local dx, dy = Input.mouseDelta()
     yaw = (yaw + dx * 0.115) % 360
     pitch = clamp(pitch - dy * 0.115, -83, 83)
-    local direction, right = look(yaw, 0), look(yaw + 90, 0)
-    local move = v(0, 0, 0)
-    if Input.down("w") or Input.down("up") then move = add(move, direction) end
-    if Input.down("s") or Input.down("down") then move = sub(move, direction) end
-    if Input.down("d") or Input.down("right") then move = add(move, right) end
-    if Input.down("a") or Input.down("left") then move = sub(move, right) end
-    local speed = Input.down("shift") and rules.sprint or rules.walk
-    Physics.move(player.body, mul(unit(move), speed))
-    if Input.pressed("space") then Physics.jump(player.body, rules.jump) end
-    local walkGoal = length(move) > 0 and Physics.grounded(player.body) and 1 or 0
-    walkBlend = walkBlend + (walkGoal - walkBlend) * math.min(1, dt * 11)
-    if now >= player.cooldown then
-        local aim = look(yaw, pitch)
-        if Input.down("mouse2") or Input.pressed("mouse2") then fireOrb(player, aim)
-        elseif Input.down("mouse1") or Input.pressed("mouse1") then firePulse(player, aim) end
+    local buttons = 0
+    if Input.down("w") or Input.down("up") then buttons = buttons | wire.forward end
+    if Input.down("s") or Input.down("down") then buttons = buttons | wire.backward end
+    if Input.down("d") or Input.down("right") then buttons = buttons | wire.right end
+    if Input.down("a") or Input.down("left") then buttons = buttons | wire.left end
+    if Input.down("shift") then buttons = buttons | wire.sprint end
+    if Input.down("mouse1") then buttons = buttons | wire.pulseDown end
+    if Input.down("mouse2") then buttons = buttons | wire.orbDown end
+    return {yaw = yaw, pitch = pitch, buttons = buttons, jump = Input.pressed("space"),
+        pulse = Input.pressed("mouse1"), orb = Input.pressed("mouse2")}
+end
+
+local function moveHuman(actor, command, dt)
+    local direction, right = look(command.yaw, 0), look(command.yaw + 90, 0)
+    local move, buttons = zero, command.buttons
+    if buttons & wire.forward ~= 0 then move = add(move, direction) end
+    if buttons & wire.backward ~= 0 then move = sub(move, direction) end
+    if buttons & wire.right ~= 0 then move = add(move, right) end
+    if buttons & wire.left ~= 0 then move = sub(move, right) end
+    local speed = buttons & wire.sprint ~= 0 and rules.sprint or rules.walk
+    Physics.move(actor.body, mul(unit(move), speed))
+    if command.jump then Physics.jump(actor.body, rules.jump) end
+    if actor == player then
+        local walkGoal = length(move) > 0 and Physics.grounded(actor.body) and 1 or 0
+        walkBlend = walkBlend + (walkGoal - walkBlend) * math.min(1, dt * 11)
     end
 end
 
-local function update(dt)
-    now = now + dt
-    if Input.pressed("escape") then Game.quit() end
-    if Input.pressed("r") or (winner and Input.pressed("enter")) then Game.restart() end
-    for _, actor in ipairs(actors) do
-        if actor.corpse then updateCorpse(actor, dt) end
-    end
-    if winner then return end
+local function idleControls(actor)
+    return {yaw = actor.angle % 360, pitch = actor.pitch, buttons = 0}
+end
 
+local function hostHuman(actor, dt)
+    local command
+    if actor == player then
+        command = localControls()
+    elseif actor.command and actor.command.life == actor.deaths then
+        local current = actor.command
+        command = {yaw = current.yaw, pitch = current.pitch, buttons = current.buttons,
+            jump = current.jump ~= actor.jump, pulse = current.pulse ~= actor.pulse, orb = current.orb ~= actor.orb}
+        actor.jump, actor.pulse, actor.orb = current.jump, current.pulse, current.orb
+    else
+        command = idleControls(actor)
+    end
+    if actor.visual then animateActor(actor) end
+    actor.angle, actor.pitch = command.yaw, command.pitch
+    moveHuman(actor, command, dt)
+    if now >= actor.cooldown then
+        local aim = look(command.yaw, command.pitch)
+        if command.buttons & wire.orbDown ~= 0 or command.orb then fireOrb(actor, aim)
+        elseif command.buttons & wire.pulseDown ~= 0 or command.pulse then firePulse(actor, aim) end
+    end
+end
+
+local function updateEffects(dt)
     kick = math.max(0, kick - dt * 114)
     muzzle = math.max(0, muzzle - dt)
     hitFlash = math.max(0, hitFlash - dt)
     damageFlash = math.max(0, damageFlash - dt * 1.6)
     motion = motion + dt * 11
+end
 
-    for _, actor in ipairs(actors) do
-        if not actor.body and now >= actor.respawn then respawn(actor) end
-        if actor.body then
-            if actor ~= player or runBot then botMove(actor, dt) else playerMove(dt) end
-        end
-        if winner then break end
-    end
-    for id, projectile in pairs(projectiles) do
-        if now >= projectile.endTime then burst(id) end
-    end
+local function updateScene()
     for i = #effects, 1, -1 do
         local effect = effects[i]
         if now >= effect.untilTime then
@@ -541,7 +609,7 @@ local function update(dt)
         end
     end
     for _, pickup in pairs(pickups) do
-        local active = now >= pickup.untilTime
+        local active = mode == "client" and pickup.active or (mode ~= "client" and now >= pickup.untilTime)
         for _, part in ipairs(pickup.parts) do
             if active then
                 Entity.setPosition(part.id, add(pickup.position, v(0, 0, part.offset + math.sin(now * 3) * 0.14)))
@@ -550,6 +618,76 @@ local function update(dt)
             Entity.setVisible(part.id, active)
         end
     end
+end
+
+local function interpolate(proxy, dt)
+    if not proxy.from then return end
+    proxy.progress = math.min(1, proxy.progress + dt / 0.05)
+    Entity.setPosition(proxy.id, add(proxy.from, mul(sub(proxy.to, proxy.from), proxy.progress)))
+end
+
+local function lerpProxy(proxy, id, position)
+    proxy.id, proxy.from, proxy.to, proxy.progress = id, Entity.position(id), position, 0
+end
+
+local function recordPrediction()
+    if not lastSent or not player.body then return end
+    prediction[lastSent % 256] = {seq = lastSent, position = Entity.position(player.body),
+        velocity = Entity.velocity(player.body)}
+end
+
+local function clientUpdate(dt)
+    recordPrediction()
+    if serverTime and not winner then
+        local command = player.body and localControls() or idleControls(player)
+        if player.body then moveHuman(player, command, dt) end
+        for _, action in ipairs(inputActions) do
+            if command[action] then clientInput[action] = (clientInput[action] + 1) & 0xffffffff end
+            command[action] = clientInput[action]
+        end
+        command.life = player.deaths
+        lastSent = Network.sendInput(wire.packInput(command))
+    end
+
+    for _, actor in ipairs(actors) do
+        if actor ~= player and actor.body then
+            interpolate(actor.proxy, dt)
+            actor.angle = actor.facingFrom + actor.facingDelta * actor.proxy.progress
+            if winner then playMotion(actor, "Idle", true, 1, 0.15)
+            else animateActor(actor, actor.grounded) end
+        end
+    end
+    for _, orb in pairs(replicatedOrbs) do interpolate(orb, dt) end
+end
+
+local function update(dt)
+    now = now + dt
+    if mode == "offline" and Input.pressed("escape") then Game.quit() end
+    if mode ~= "client" and (Input.pressed("r") or (winner and Input.pressed("enter"))) then Game.restart() end
+    for _, actor in ipairs(actors) do
+        if actor.corpse then updateCorpse(actor, dt) end
+        if actor.corpseVisible and Animation.finished(actor.visual) then
+            Entity.setVisible(actor.visual, false)
+            actor.corpseVisible = false
+        end
+    end
+    if mode == "offline" and winner then return end
+    updateEffects(dt)
+    if mode == "client" then
+        clientUpdate(dt)
+    elseif not winner then
+        for _, actor in ipairs(actors) do
+            if not actor.body and now >= actor.respawn then respawn(actor) end
+            if actor.body then
+                if actor.human and not runBot then hostHuman(actor, dt) else botMove(actor, dt) end
+            end
+            if winner then break end
+        end
+        for id, projectile in pairs(projectiles) do
+            if now >= projectile.endTime then burst(id) end
+        end
+    end
+    updateScene()
 end
 
 local function hud()
@@ -652,8 +790,12 @@ local function hud()
     if not player.body and not winner then
         rect(cx - 133, cy - 49, 266, 83, ink)
         rect(cx - 133, cy - 49, 266, 2, red)
-        centered("SIGNAL LOST", cx, cy - 31, 1.8, white)
-        centered(string.format("RESPAWN IN %.1f", math.max(0, player.respawn - now)), cx, cy - 2, 1.2, muted)
+        if mode == "client" and not serverTime then
+            centered("WAITING FOR MATCH", cx, cy - 22, 1.6, white)
+        else
+            centered("SIGNAL LOST", cx, cy - 31, 1.8, white)
+            centered(string.format("RESPAWN IN %.1f", math.max(0, player.respawn - now)), cx, cy - 2, 1.2, muted)
+        end
     end
     if winner or Input.down("tab") then
         rect(cx - 250, cy - 142, 500, 280, ink)
@@ -667,15 +809,29 @@ local function hud()
             local row = cy - 51 + (i - 1) * 34
             rect(cx - 217, row - 4, 434, 29, alpha(actor.color, 0.09))
             text(actor.name, cx - 202, row + 4, 1.45, actor.color)
+            if mode ~= "offline" then
+                local label = actor == player and "LOCAL" or (actor.human and "HUMAN" or "BOT")
+                text(label, cx - 100, row + 7, 1, muted)
+            end
             centered(tostring(actor.score), cx + 44, row + 4, 1.45, white)
             centered(tostring(actor.deaths), cx + 142, row + 4, 1.45, white)
         end
-        if winner then centered("ENTER  NEW MATCH", cx, cy + 110, 1.15, muted) end
+        if winner then
+            local restart = mode == "client" and "WAITING FOR HOST" or "ENTER  NEW MATCH"
+            centered(restart, cx, cy + 110, 1.15, muted)
+        end
     end
 end
 
 local function start()
-    runBot = Game.headless()
+    mode = Network and Network.mode() or "offline"
+    runBot = mode == "offline" and Game.headless()
+    local localSlot = mode == "offline" and 1 or Network.localPlayer()
+    local humans = mode == "offline" and {true, false, false, false} or Network.players()
+    serverTime, lastSent = nil, nil
+    yaw, pitch = 0, 0
+    clientInput, prediction, replicatedOrbs = {jump = 0, pulse = 0, orb = 0}, {}, {}
+    pickupOrder = {}
     math.randomseed(Game.seed())
     now, winner, lastFrag = 0, nil, nil
     kick, muzzle, hitFlash, damageFlash, motion, walkBlend = 0, 0, 0, 0, 0, 0
@@ -684,13 +840,18 @@ local function start()
     for i = 1, 6 do
         spawnPoints[i] = Entity.position(assert(World.find("spawn-" .. i), "Missing spawn marker " .. i))
     end
-    player = newActor("PILOT", teal, true)
-    newActor("VANTA", amber)
-    newActor("KESTREL", {0.66, 0.63, 1.00, 1})
-    newActor("ROOK", {1.00, 0.40, 0.52, 1})
+    newActor("PILOT", teal, localSlot == 1)
+    newActor("VANTA", amber, localSlot == 2)
+    newActor("KESTREL", {0.66, 0.63, 1.00, 1}, localSlot == 3)
+    newActor("ROOK", {1.00, 0.40, 0.52, 1}, localSlot == 4)
+    player = actors[localSlot]
     for i, actor in ipairs(actors) do
-        actor.spawn = i
-        respawn(actor)
+        actor.spawn, actor.human = i, humans[i]
+        actor.jump, actor.pulse, actor.orb = 0, 0, 0
+        actor.angle, actor.pitch, actor.respawn = 0, 0, 0
+        actor.hp, actor.cells, actor.orbs = rules.maxHealth, 48, 4
+        actor.proxy = {}
+        if mode ~= "client" then respawn(actor) end
     end
     addPickup("health-1", "health", teal)
     addPickup("health-2", "health", teal)
@@ -699,8 +860,223 @@ local function start()
     ambient = Audio.play("sounds/ambient.wav", 0.25, true)
 end
 
+local function playerChanged(slot, human)
+    if mode ~= "host" or type(slot) ~= "number" or slot % 1 ~= 0 or slot < 2 or slot > 4 then return end
+    local actor = actors[slot]
+    actor.human, actor.command, actor.inputSeq = human, nil, nil
+    actor.jump, actor.pulse, actor.orb = 0, 0, 0
+    actor.nextPlan = now
+    Game.log(string.format("ARENA_PLAYER_%s slot=%d name=%s", human and "JOIN" or "LEAVE", slot, actor.name))
+end
+
+local function networkInput(slot, data, seq)
+    if mode ~= "host" or type(slot) ~= "number" or slot % 1 ~= 0 or slot < 2 or slot > 4 then return end
+    local actor = actors[slot]
+    if not actor.human then return end
+    if data == nil then
+        actor.command = nil
+        return
+    end
+    local command = wire.readInput(data)
+    if not command or math.type(seq) ~= "integer" or seq < 1 or (actor.inputSeq and seq <= actor.inputSeq) then return end
+    actor.command, actor.inputSeq = command, seq
+end
+
+local function saveSnapshot()
+    if mode ~= "host" then return "" end
+    local state = {
+        now = now, winner = winner and winner.spawn or 0, pickups = 0,
+        killer = lastFrag and lastFrag.killer or 0, victim = lastFrag and lastFrag.victim or 0,
+        fragTime = lastFrag and lastFrag.time or 0, actors = {}, projectiles = {},
+    }
+    for i, pickup in ipairs(pickupOrder) do
+        if now >= pickup.untilTime then state.pickups = state.pickups | (1 << (i - 1)) end
+    end
+    for i, actor in ipairs(actors) do
+        local body, flags = actor.body, 0
+        if body then flags = flags | wire.alive end
+        if actor.human then flags = flags | wire.human end
+        if body and Physics.grounded(body) then flags = flags | wire.grounded end
+        -- A remote client sees even the host's corpse, which has no host-local visual.
+        if not body and now < actor.respawn - 0.3 then flags = flags | wire.corpse end
+        state.actors[i] = {flags = flags, hp = actor.hp, cells = actor.cells, orbs = actor.orbs,
+            score = actor.score, deaths = actor.deaths, respawn = actor.respawn,
+            angle = actor.angle, pitch = actor.pitch, position = body and Entity.position(body) or actor.deathPosition,
+            velocity = body and Entity.velocity(body) or zero}
+    end
+    for id in pairs(projectiles) do
+        state.projectiles[#state.projectiles + 1] = {id = id, position = Entity.position(id)}
+    end
+    return wire.packSnapshot(state)
+end
+
+local function reconcile(update, ack)
+    recordPrediction()
+    local current = Entity.position(player.body)
+    local sample = math.type(ack) == "integer" and prediction[ack % 256]
+    if not sample or sample.seq ~= ack then
+        Entity.setPosition(player.body, update.position)
+        Entity.setVelocity(player.body, update.velocity)
+        return
+    end
+    local correction = sub(update.position, sample.position)
+    if length(correction) > 2.5 then
+        Entity.setPosition(player.body, update.position)
+        Entity.setVelocity(player.body, update.velocity)
+        prediction = {}
+        lastSent = nil
+        return
+    end
+    local velocityCorrection = sub(update.velocity, sample.velocity)
+    Entity.setPosition(player.body, add(current, correction))
+    Entity.setVelocity(player.body, add(Entity.velocity(player.body), velocityCorrection))
+    -- Pending samples were measured before this correction. Keep their displacement
+    -- relative to the acknowledged prediction when a later acknowledgement arrives.
+    for index, pending in pairs(prediction) do
+        if pending.seq < ack then
+            prediction[index] = nil
+        else
+            pending.position = add(pending.position, correction)
+            pending.velocity = add(pending.velocity, velocityCorrection)
+        end
+    end
+end
+
+local function updateReplica(actor, update, ack, matchEnded)
+    local changedLife = actor.deaths ~= update.deaths
+    actor.human = update.flags & wire.human ~= 0
+    actor.hp, actor.cells, actor.orbs = update.hp, update.cells, update.orbs
+    actor.score, actor.deaths, actor.respawn = update.score, update.deaths, update.respawn
+    if update.flags & wire.alive == 0 then
+        if actor.body then
+            World.destroy(actor.body)
+            actor.body = nil
+        end
+        if actor == player then
+            prediction, lastSent = {}, nil
+            if not serverTime then Camera.setPosition(add(update.position, v(0, 0, rules.eye))) end
+        elseif update.flags & wire.corpse ~= 0 then
+            paintActor(actor, update.position, update.angle)
+            if changedLife or not serverTime then
+                Animation.stop(actor.visual)
+                playMotion(actor, "Death", false, 1, 0)
+                actor.corpseVisible = true
+                Entity.setVisible(actor.visual, true)
+            end
+        elseif update.flags & wire.corpse == 0 and not actor.corpseVisible then
+            Entity.setVisible(actor.visual, false)
+        end
+        return
+    end
+
+    local arrived = not actor.body or changedLife
+    if arrived then
+        if actor.body then World.destroy(actor.body) end
+        spawnBody(actor, update.position, actor == player)
+        actor.angle = update.angle
+        if actor.visual then
+            actor.clip, actor.airborne, actor.corpseVisible = nil, false, false
+            playMotion(actor, "Idle", true, 1, 0)
+            Entity.setVisible(actor.visual, true)
+        end
+    end
+    if actor == player then
+        if arrived then
+            yaw, pitch = update.angle % 360, clamp(update.pitch, -83, 83)
+            kick, damageFlash, hitFlash = 0, 0, 0
+            prediction, lastSent = {}, nil
+        end
+        if arrived or matchEnded then
+            Entity.setPosition(actor.body, update.position)
+            Entity.setVelocity(actor.body, matchEnded and zero or update.velocity)
+        else
+            reconcile(update, ack)
+        end
+    else
+        actor.facingFrom = actor.angle
+        actor.facingDelta = (update.angle - actor.angle + 180) % 360 - 180
+        actor.grounded = update.flags & wire.grounded ~= 0
+        Entity.setVelocity(actor.body, update.velocity)
+        lerpProxy(actor.proxy, actor.body, update.position)
+    end
+end
+
+local function loadSnapshot(data, ack)
+    if mode ~= "client" then return end
+    local state = wire.readSnapshot(data)
+    if not state or (serverTime and state.now <= serverTime) then return end
+
+    if not serverTime then Game.log(string.format("ARENA_SNAPSHOT local=%d", player.spawn)) end
+    local nextWinner = actors[state.winner]
+    if nextWinner and not winner then sound("victory", 0.8) end
+    winner = nextWinner
+    for i, update in ipairs(state.actors) do updateReplica(actors[i], update, ack, winner ~= nil) end
+    for i, pickup in ipairs(pickupOrder) do pickup.active = state.pickups & (1 << (i - 1)) ~= 0 end
+    local visible = {}
+    for _, projectile in ipairs(state.projectiles) do
+        local orb = replicatedOrbs[projectile.id]
+        if not orb then
+            orb = {id = shape("arc-orb", projectile.position, {0.28, 0.28, 0.28}, amber)}
+            replicatedOrbs[projectile.id] = orb
+        end
+        lerpProxy(orb, orb.id, projectile.position)
+        visible[projectile.id] = true
+    end
+    for id, orb in pairs(replicatedOrbs) do
+        if not visible[id] then
+            World.destroy(orb.id)
+            replicatedOrbs[id] = nil
+        end
+    end
+    local killer, victim = actors[state.killer], actors[state.victim]
+    if killer and victim then
+        lastFrag = {text = killer.name .. " > " .. victim.name,
+            time = now - (state.now - state.fragTime), color = killer.color}
+    end
+    player.respawn = now + (player.respawn - state.now)
+    serverTime = state.now
+end
+
+local function networkEvent(data)
+    if mode ~= "client" then return end
+    local kind, slot, other, point, target = wire.readEvent(data)
+    if not kind then return end
+    local actor, attacker = actors[slot], actors[other]
+    if kind == wire.pulse or kind == wire.pulseHit then
+        pulseEffects(actor, point, target, unit(sub(target, point)), kind == wire.pulseHit, true)
+    elseif kind == wire.orb then
+        orbEffects(actor, point, target, true)
+    elseif kind == wire.burst then
+        burstEffects(point)
+    elseif kind == wire.damage or kind == wire.death then
+        if actor == player then damageFlash = 0.52 end
+        if attacker == player then
+            hitFlash = 0.18
+            sound("impact", 0.35)
+        elseif actor == player then
+            sound("impact", 0.32)
+        end
+        if kind == wire.death then
+            makeEffect("fighter-discharge", point, {0.95, 0.95, 1.2}, actor.color, 0.19)
+        elseif actor.visual and actor.body then
+            Animation.overlay(actor.visual, "Hit", upperBody)
+        end
+    elseif kind == wire.respawn then
+        sound("respawn", actor == player and 0.55 or 0.32, point)
+    elseif kind == wire.pickup then
+        sound("pickup", actor == player and 0.62 or 0.22, point)
+    end
+end
+
+
 return {
     OnStart = start,
+    OnNetworkInput = networkInput,
+    OnSaveSnapshot = saveSnapshot,
+    OnLoadSnapshot = loadSnapshot,
+    OnNetworkEvent = networkEvent,
+    OnPlayerJoined = function(slot) playerChanged(slot, true) end,
+    OnPlayerLeft = function(slot) playerChanged(slot, false) end,
     OnUpdate = update,
     OnCollision = collision,
     OnDraw = hud,

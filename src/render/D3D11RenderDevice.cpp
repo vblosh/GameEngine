@@ -2,6 +2,7 @@
 
 #include <hidusage.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -208,6 +209,7 @@ LRESULT CALLBACK D3D11RenderDevice::windowProcedure(HWND window, UINT message, W
         self->setRelativeMouse(false);
         self->keys_.fill(false);
         self->presses_.fill(false);
+        self->text_.clear();
         break;
     case WM_WINDOWPOSCHANGED:
         if (self->relativeMouse_ && !self->clipMouse()) self->setRelativeMouse(false);
@@ -252,6 +254,13 @@ LRESULT CALLBACK D3D11RenderDevice::windowProcedure(HWND window, UINT message, W
         if (wParam < self->keys_.size()) self->keys_[wParam] = false;
         if (message == WM_KEYUP) return 0;
         break;
+    case WM_CHAR:
+        if (!self->relativeMouse_ && self->text_.size() < 128 &&
+            (wParam == '\b' || (wParam >= 32 && wParam <= 126))) {
+            self->text_.append(std::min<size_t>(LOWORD(lParam), 128 - self->text_.size()),
+                               static_cast<char>(wParam));
+        }
+        return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
 }
@@ -287,6 +296,16 @@ bool D3D11RenderDevice::takePress(unsigned virtualKey) {
 
 bool D3D11RenderDevice::focused() const {
     return window_ && GetFocus() == window_ && GetForegroundWindow() == window_;
+}
+
+POINT D3D11RenderDevice::mousePosition() const {
+    POINT position{};
+    if (window_ && GetCursorPos(&position) && ScreenToClient(window_, &position)) return position;
+    return {-1, -1};
+}
+
+std::string D3D11RenderDevice::takeText() {
+    return std::exchange(text_, {});
 }
 
 void D3D11RenderDevice::accumulateMouse(HRAWINPUT handle) {

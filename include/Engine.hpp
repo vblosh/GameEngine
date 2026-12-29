@@ -1,4 +1,5 @@
 #pragma once
+#include "Network.hpp"
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -166,6 +167,9 @@ struct World {
 };
 
 struct Input {
+    std::string text;
+    float mouseX = 0, mouseY = 0;
+    bool pointer = false;
     std::set<std::string> down, pressed, released; // lowercase names w space mouse1 mouse2 etc.
     float dx = 0, dy = 0;
     int width = 1280, height = 720;
@@ -206,6 +210,9 @@ public:
 };
 
 struct Context {
+    Network* network = nullptr;
+    uint64_t content = 0;
+    bool networkEnabled = false;
     Path root;
     World world;
     Input input;
@@ -227,6 +234,8 @@ public:
     void start(Context& ctx, const Path& entry); // absolute
     void update(float dt);
     void collision(Id a, Id b);
+    void networkMessage(const Network::Message&);
+    std::string snapshot();
     void draw();
     void stop();
 };

@@ -4,7 +4,7 @@ Run a 3D game from a folder of Lua 5.4 scripts, JSON scenes and assets. The Wind
 
 ## Play
 
-In the Windows player package, double-click **GameEngine.exe** for Relay Arena. Use WASD to move, the mouse to look, left and right buttons to fire, Space to jump, Tab for scores, R to restart and Escape to quit. To explore the noncombat sample, run this from PowerShell in the extracted package.
+Double-click **GameEngine.exe** and choose **Single Player**, **Host Game** or **Join Game**. Up to four people can play Relay Arena on a LAN or VPN. See [multiplayer setup and shortcuts](docs/Multiplayer.md). Use WASD to move, the mouse to look, left and right buttons to fire, Space to jump, and Tab for scores. Escape quits offline or opens the network match menu. To explore the noncombat sample, run this from PowerShell in the extracted package.
 
 ```powershell
 .\GameEngine.exe --game games/Sandbox
@@ -75,13 +75,13 @@ Run `python tools/package.py` after testing the Release build to create the sour
 .\GameEngine.exe --game games/Arena --frames 60 --capture arena.bmp
 ```
 
-- `--frames N` limits the number of 60 Hz simulation ticks. Interactive mode renders at the display cadence. Headless mode runs at full speed without opening a graphics or sound device, with a default limit of 36,000 ticks. The Arena script enables a bot pilot in headless mode.
+- `--frames N` limits the number of 60 Hz simulation ticks. Interactive mode renders at the display cadence. Headless mode defaults to 36,000 ticks. Offline headless Arena runs at full speed with an AI pilot. Network sessions run in real time and accept scripted player inputs, including when headless.
 - `--capture FILE.bmp` renders the last tick offscreen using Direct3D, defaulting to one tick. Combine with `--headless` for the bot viewpoint. The renderer uses the Windows software adapter when hardware device creation fails.
 - `--input FILE.json` replays ordered events on zero-based simulation ticks. For example, `[{"frame":0,"press":"w"},{"frame":12,"dx":50},{"frame":60,"release":"w"}]` moves forward for one second with a mouse turn. Use lowercase key names. Input and capture filenames resolve against the working directory.
 - `--seed N` supplies an integer to `Game.seed()`. A game chooses how to seed its random generator. `--help` prints usage.
 
 ## Implementation boundaries
 
-The C++20 host owns scene loading, the fixed-step simulation, skeletal playback, audio and rendering. Lua owns game rules and AI. Use static or skinned glTF 2.0 or GLB triangle meshes with base-color textures, PNG or JPEG images and PCM WAV sound effects. Entity size scales imported geometry. The renderer uses directional fill and up to 32 point lights. It does not implement full PBR materials or compressed mesh extensions. Collision uses swept, axis-aligned boxes including for imported meshes. Navigation uses authored waypoint edges. This version targets offline games and has no visual editor or network session layer.
+The C++20 host owns scene loading, the fixed-step simulation, skeletal playback, audio and rendering. Lua owns game rules and AI. Use static or skinned glTF 2.0 or GLB triangle meshes with base-color textures, PNG or JPEG images and PCM WAV sound effects. Entity size scales imported geometry. The renderer uses directional fill and up to 32 point lights. It does not implement full PBR materials or compressed mesh extensions. Collision uses swept, axis-aligned boxes including for imported meshes. Navigation uses authored waypoint edges. Games can opt into the [Lua networking API](docs/Lua.md#lan-networking). This distribution contains the player and example games.
 
 See [source and distribution notices](THIRD_PARTY.md).

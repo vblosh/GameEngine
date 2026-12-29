@@ -37,6 +37,16 @@ std::string string(lua_State* lua, int index) {
     return {value, length};
 }
 
+std::string networkPayload(lua_State* lua, int index, std::size_t limit, const char* name) {
+    if (lua_type(lua, index) != LUA_TSTRING)
+        throw std::runtime_error(std::string(name) + " requires a binary string");
+    std::size_t length = 0;
+    const char* data = lua_tolstring(lua, index, &length);
+    if (length > limit)
+        throw std::runtime_error(std::string(name) + " exceeds " + std::to_string(limit) + " bytes");
+    return {data, length};
+}
+
 bool boolean(lua_State* lua, int index) {
     if (!lua_isboolean(lua, index)) throw std::runtime_error("expected a boolean");
     return lua_toboolean(lua, index) != 0;
@@ -100,6 +110,10 @@ T optional(lua_State* lua, int index, T fallback, T (*read)(lua_State*, int)) {
 void push(lua_State* lua, const std::string& value) {
     lua_pushlstring(lua, value.data(), value.size());
 }
+
+void push(lua_State* lua, lua_Integer value) { lua_pushinteger(lua, value); }
+
+void push(lua_State* lua, std::nullptr_t) { lua_pushnil(lua); }
 
 void push(lua_State* lua, Vec value) {
     lua_createtable(lua, 3, 3);
@@ -474,6 +488,85 @@ struct Scripts::Impl {
     int seed() { lua_pushinteger(lua, ctx.seed); return 1; }
     int log() { std::cout << string(lua, 1) << '\n'; return 0; }
 
+    Network::Mode mode() const {
+        return ctx.network ? ctx.network->mode() : Network::Mode::Offline;
+    }
+
+    int networkMode() {
+        const char* name = "offline";
+        switch (mode()) {
+            case Network::Mode::Offline: break;
+            case Network::Mode::Hosting: name = "host"; break;
+            case Network::Mode::Connecting: name = "connecting"; break;
+            case Network::Mode::Client: name = "client"; break;
+        }
+        lua_pushstring(lua, name);
+        return 1;
+    }
+
+    int networkLocalPlayer() {
+        const auto player = ctx.network ? ctx.network->localPlayer() : 0;
+        lua_pushinteger(lua, player == 0 ? 1 : player);
+        return 1;
+    }
+
+    int networkPlayers() {
+        const auto players = mode() == Network::Mode::Offline ? std::array{true, false, false, false}
+                                                            : ctx.network->players();
+        lua_createtable(lua, static_cast<int>(players.size()), 0);
+        for (std::size_t i = 0; i < players.size(); ++i) {
+            lua_pushboolean(lua, players[i]);
+            lua_rawseti(lua, -2, static_cast<lua_Integer>(i + 1));
+        }
+        return 1;
+    }
+
+    int networkSendInput() {
+        if (mode() != Network::Mode::Client) throw std::runtime_error("Network.sendInput requires client mode");
+        const auto data = networkPayload(lua, 1, 256, "Network.sendInput");
+        lua_pushinteger(lua, ctx.network->sendInput(data));
+        return 1;
+    }
+
+    int networkSendEvent() {
+        if (mode() != Network::Mode::Hosting) throw std::runtime_error("Network.sendEvent requires host mode");
+        ctx.network->sendEvent(networkPayload(lua, 1, 768, "Network.sendEvent"));
+        return 0;
+    }
+
+    void requireNetworkStart() const {
+        if (!ctx.network || !ctx.networkEnabled) throw std::runtime_error("networking is disabled for this game");
+        if (mode() != Network::Mode::Offline) throw std::runtime_error("leave the current network session first");
+    }
+
+    uint16_t networkPort(int index) const {
+        if (!lua_isinteger(lua, index)) throw std::runtime_error("expected an integer network port");
+        const auto port = lua_tointeger(lua, index);
+        if (port < 1 || port > std::numeric_limits<uint16_t>::max())
+            throw std::runtime_error("network port must be between 1 and 65535");
+        return static_cast<uint16_t>(port);
+    }
+
+    int networkHost() {
+        requireNetworkStart();
+        ctx.network->host(networkPort(1), ctx.content);
+        return 0;
+    }
+
+    int networkJoin() {
+        requireNetworkStart();
+        const auto address = networkPayload(lua, 1, 15, "Network.join");
+        if (address.empty() || address.find('\0') != std::string::npos)
+            throw std::runtime_error("expected a numeric IPv4 address");
+        ctx.network->join(address, networkPort(2), ctx.content);
+        return 0;
+    }
+
+    int networkLeave() {
+        if (ctx.network) ctx.network->leave();
+        return 0;
+    }
+
     int after() {
         const float delay = number(lua, 1);
         if (delay < 0 || !lua_isfunction(lua, 2)) throw std::runtime_error("expected non-negative delay and timer callback");
@@ -561,6 +654,10 @@ struct Scripts::Impl {
                         {"quit", invoke<&Impl::quit>}, {"time", invoke<&Impl::time>}, {"seed", invoke<&Impl::seed>},
                         {"headless", invoke<&Impl::headless>}, {"log", invoke<&Impl::log>}, {"after", invoke<&Impl::after>},
                         {"cancel", invoke<&Impl::cancel>}});
+        module("Network", {{"mode", invoke<&Impl::networkMode>}, {"localPlayer", invoke<&Impl::networkLocalPlayer>},
+                           {"players", invoke<&Impl::networkPlayers>}, {"sendInput", invoke<&Impl::networkSendInput>},
+                           {"sendEvent", invoke<&Impl::networkSendEvent>}, {"host", invoke<&Impl::networkHost>},
+                           {"join", invoke<&Impl::networkJoin>}, {"leave", invoke<&Impl::networkLeave>}});
 
         const auto source = readScript(entry);
         const auto filename = "@" + utf8(entry);
@@ -585,6 +682,13 @@ struct Scripts::Impl {
 
     void call(const char* name) {
         if (callback(name)) protectedCall(lua, 0, 0, name);
+    }
+
+    template<class... Args>
+    void networkCallback(const char* name, const Args&... args) {
+        if (!callback(name)) return;
+        (push(lua, args), ...);
+        protectedCall(lua, sizeof...(Args), 0, name);
     }
 };
 
@@ -612,6 +716,37 @@ void Scripts::collision(Id a, Id b) {
     lua_pushinteger(p->lua, a);
     lua_pushinteger(p->lua, b);
     protectedCall(p->lua, 2, 0, "OnCollision");
+}
+
+void Scripts::networkMessage(const Network::Message& message) {
+    if (!p) return;
+    switch (message.kind) {
+        case Network::Kind::Connected: p->networkCallback("OnConnected", message.slot); break;
+        case Network::Kind::Joined: p->networkCallback("OnPlayerJoined", message.slot); break;
+        case Network::Kind::Left: p->networkCallback("OnPlayerLeft", message.slot); break;
+        case Network::Kind::Disconnected: p->networkCallback("OnDisconnected", message.data); break;
+        case Network::Kind::Input: p->networkCallback("OnNetworkInput", message.slot, message.data, message.sequence); break;
+        case Network::Kind::Stale:
+            p->networkCallback("OnNetworkInput", message.slot, nullptr, message.sequence);
+            break;
+        case Network::Kind::Snapshot: p->networkCallback("OnLoadSnapshot", message.data, message.sequence); break;
+        case Network::Kind::Event: p->networkCallback("OnNetworkEvent", message.data); break;
+        case Network::Kind::Restart: break;
+    }
+}
+
+std::string Scripts::snapshot() {
+    constexpr const char* name = "OnSaveSnapshot";
+    if (!p || p->mode() != Network::Mode::Hosting || !p->callback(name)) return {};
+    protectedCall(p->lua, 0, 1, name);
+    try {
+        auto data = networkPayload(p->lua, -1, 32768, name);
+        lua_pop(p->lua, 1);
+        return data;
+    } catch (...) {
+        lua_pop(p->lua, 1);
+        throw;
+    }
 }
 
 void Scripts::draw() {

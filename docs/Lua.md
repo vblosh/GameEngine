@@ -120,3 +120,31 @@ HUD coordinates are pixels measured from the top left. Omit the color argument f
 | `Game.log(text)` | Writes text to standard output. |
 | `Game.after(seconds, callback)` | Schedules a single callback and returns a timer handle. A zero-delay timer runs on the next update. |
 | `Game.cancel(handle)` | Cancels a pending timer and returns whether it was found. |
+
+## LAN networking
+
+Set `"multiplayer": true` in `game.json` to enable LAN sessions. The host runs the authoritative simulation. Games define the binary formats for player input, snapshots, and events. Lua strings preserve all payload bytes, including zero bytes. Slots are numbered 1 through 4, with the host in slot 1. Games can use unoccupied slots for bots.
+
+| Function | Behavior |
+| --- | --- |
+| `Network.mode()` | Returns `offline`, `host`, `connecting`, or `client`. |
+| `Network.localPlayer()` | Returns the local slot. Returns 1 offline and while connecting. |
+| `Network.players()` | Returns four booleans indexed by slot. `true` identifies an occupied human slot. Offline, only slot 1 is occupied. While connecting, all four are `false`. |
+| `Network.host(port)` | Opens a LAN session on the given UDP port. The game must enable networking, and the session must be offline. |
+| `Network.join(address, port)` | Starts joining a host at a numeric IPv4 address and UDP port. The game must enable networking, and the session must be offline. |
+| `Network.leave()` | Leaves the current session and returns to offline mode. |
+| `Network.sendInput(data)` | Sends up to 256 bytes from a connected client and returns the input sequence number. |
+| `Network.sendEvent(data)` | Broadcasts up to 768 bytes from the host to connected clients. |
+
+Ports are integers from 1 to 65535. Invalid arguments, local setup failures, and sending in the wrong mode raise Lua errors. Use `pcall` to handle setup errors in a menu. A remote rejection or timeout arrives via `OnDisconnected(reason)`.
+
+| Callback | Arguments and timing |
+| --- | --- |
+| `OnConnected(slot)` | A client completed the handshake and was assigned `slot`. |
+| `OnDisconnected(reason)` | A connection attempt or remote session ended. `reason` is a string. |
+| `OnPlayerJoined(slot)` | A remote human took a slot. |
+| `OnPlayerLeft(slot)` | A remote human vacated a slot. |
+| `OnNetworkInput(slot, data, seq)` | The host received input `data` with sequence `seq` from `slot`. When input goes stale, `data` is `nil` and `seq` is the last received sequence for that slot. Clear held input for that slot until new input arrives. |
+| `OnSaveSnapshot()` | The host serializes simulation state to a binary string of up to 32,768 bytes. It runs at 20 Hz after the tick's collision callbacks. Return an empty string to skip publishing a new snapshot. |
+| `OnLoadSnapshot(data, ackSeq)` | The client received an authoritative snapshot. `ackSeq` identifies the last input sequence the host acknowledged for that client. |
+| `OnNetworkEvent(data)` | The client received a game-defined event from the host. |

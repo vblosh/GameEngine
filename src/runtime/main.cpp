@@ -1,9 +1,14 @@
 #include "Engine.hpp"
+#include "Menu.hpp"
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <chrono>
+#include <charconv>
+#include <thread>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -35,6 +40,9 @@ Json readJson(const Path& path) {
 }
 
 struct Options {
+    enum Start { Automatic, Offline, Host, Join } start = Automatic;
+    std::string address;
+    uint16_t port = 7777;
     Path game, capture, input;
     unsigned frames = 0, seed = 1;
     bool headless = false, help = false;
@@ -42,6 +50,18 @@ struct Options {
 
 Options parse(int argc, wchar_t** argv) {
     Options opts;
+    bool explicitPort = false;
+    auto port = [&](std::string value) {
+        if (explicitPort) throw std::runtime_error("conflicting port options");
+        explicitPort = true;
+        auto [end, error] = std::from_chars(value.data(), value.data()+value.size(), opts.port);
+        if (error != std::errc{} || end != value.data()+value.size() || !opts.port)
+            throw std::runtime_error("Expected port 1-65535");
+    };
+    auto start = [&](Options::Start mode) {
+        if (opts.start != Options::Automatic) throw std::runtime_error("conflicting launch modes");
+        opts.start = mode;
+    };
     for (int i = 1; i < argc; ++i) {
         std::wstring key = argv[i];
         auto argument = [&]() -> std::wstring {
@@ -55,6 +75,19 @@ Options parse(int argc, wchar_t** argv) {
             return static_cast<unsigned>(std::stoul(value));
         };
         if (key == L"--game") opts.game = std::filesystem::absolute(argument());
+        else if (key == L"--host") start(Options::Host);
+        else if (key == L"--offline") start(Options::Offline);
+        else if (key == L"--port") port(utf8(argument()));
+        else if (key == L"--join") {
+            start(Options::Join);
+            auto endpoint = utf8(argument());
+            const auto colon = endpoint.find(':');
+            opts.address = endpoint.substr(0, colon);
+            IN_ADDR addr{};
+            if (InetPtonA(AF_INET, opts.address.c_str(), &addr) != 1)
+                throw std::runtime_error("Expected an IPv4 address");
+            if (colon != std::string::npos) port(endpoint.substr(colon + 1));
+        }
         else if (key == L"--frames") {
             opts.frames = number();
             if (!opts.frames) throw std::runtime_error("--frames must be positive");
@@ -65,6 +98,8 @@ Options parse(int argc, wchar_t** argv) {
         else if (key == L"--help") opts.help = true;
         else throw std::runtime_error("Unknown option " + utf8(key));
     }
+    if (explicitPort && opts.start != Options::Host && opts.start != Options::Join)
+        throw std::runtime_error("--port requires --host or --join");
     if (opts.game.empty()) {
         opts.game = executableFolder();
         if (!exists(opts.game / "game.json") && exists(opts.game / "games/Arena/game.json"))
@@ -77,6 +112,7 @@ Options parse(int argc, wchar_t** argv) {
 
 struct Manifest {
     std::string name, scene, script;
+    bool multiplayer, menu;
     int width, height;
 
     explicit Manifest(const Path& game) {
@@ -85,6 +121,8 @@ struct Manifest {
             name = json.at("name");
             scene = json.at("scene");
             script = json.at("script");
+            multiplayer = json.value("multiplayer", false);
+            menu = multiplayer && json.value("menu", false);
             width = json.value("width", 1280);
             height = json.value("height", 720);
             if (name.empty() || scene.empty() || script.empty())
@@ -96,6 +134,39 @@ struct Manifest {
         }
     }
 };
+
+// Deterministic compatibility check, independent of install location and directory order.
+uint64_t contentId(const Path& root) {
+    std::vector<Path> paths;
+    for (auto it = std::filesystem::recursive_directory_iterator(root);
+         it != std::filesystem::recursive_directory_iterator(); ++it) {
+        if (it->path().filename().native().starts_with(L".") || it->is_symlink()) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (it->is_regular_file()) paths.push_back(it->path().lexically_relative(root));
+    }
+    std::sort(paths.begin(), paths.end());
+    uint64_t hash = 14695981039346656037ull;
+    auto add = [&](const char* bytes, size_t count) {
+        for (size_t i = 0; i < count; ++i)
+            hash = (hash ^ static_cast<unsigned char>(bytes[i])) * 1099511628211ull;
+    };
+    char buffer[32768];
+    for (const auto& path : paths) {
+        auto name = utf8(path);
+        add(name.c_str(), name.size()+1);
+        auto length = std::filesystem::file_size(root / path);
+        add(reinterpret_cast<const char*>(&length), sizeof(length));
+        std::ifstream in(root / path, std::ios::binary);
+        while (in) {
+            in.read(buffer, sizeof(buffer));
+            add(buffer, static_cast<size_t>(in.gcount()));
+        }
+        if (!in.eof() || in.bad()) throw std::runtime_error("Cannot read game file " + name);
+    }
+    return hash;
+}
 
 // One event per object. Preserve file order among events on the same tick.
 class Replay {
@@ -138,16 +209,30 @@ class Session {
     Replay replay;
     Audio audio;
     Renderer renderer;
+    Network net;
+    Menu menu;
+    using Mode = Network::Mode;
+    using Kind = Network::Kind;
+    enum class Screen { Main, Connecting, Play, Pause } screen = Screen::Play;
+    std::vector<std::string> addresses;
+    unsigned snapshotTicks = 0;
+    bool interactive() const { return !opts.headless && opts.capture.empty(); }
     Context ctx;
     std::unique_ptr<Scripts> scripts;
     std::string scene;
 
-    void load(std::string next) {
+    void unload() {
         if (scripts) {
             scripts->stop();
             scripts.reset();
             audio.stop(0);
         }
+        ctx.ui.clear();
+    }
+
+    void load(std::string next) {
+        unload();
+        snapshotTicks = 0;
         ctx.nextScene.clear();
         ctx.restart = false;
         ctx.time = 0;
@@ -158,21 +243,112 @@ class Session {
         scripts->start(ctx, ctx.root / std::u8string(config.script.begin(), config.script.end()));
     }
 
-    void update(unsigned frame) {
-        if (ctx.restart || !ctx.nextScene.empty())
+    void back(std::string reason = {}) {
+        unload();
+        net.leave();
+        ctx.world = {};
+        ctx.world.meshes = std::make_shared<MeshCache>(ctx.root);
+        screen = Screen::Main;
+        menu.main(reason);
+    }
+
+    void start(Options::Start mode, uint16_t port, const std::string& address) {
+        if (mode == Options::Join) {
+            net.join(address, port, ctx.content);
+            menu.connecting(address + ":" + std::to_string(port));
+            screen = Screen::Connecting;
+            return;
+        }
+        if (mode == Options::Host) {
+            net.host(port, ctx.content);
+            addresses = Network::addresses();
+            menu.setPort(port);
+            menu.setAddresses(addresses);
+        }
+        screen = Screen::Play;
+        load(config.scene);
+        if (mode == Options::Host) std::cout << "NET_HOST port=" << net.port() << std::endl;
+    }
+
+    void menuInput() {
+        using Action = Menu::Action;
+        if (screen == Screen::Play) {
+            if (net.mode() != Mode::Offline && config.menu && ctx.input.pressed.contains("escape")) {
+                screen = Screen::Pause;
+                menu.pause(net.mode() == Mode::Hosting);
+            }
+            return;
+        }
+        auto action = menu.update(ctx.input);
+        try {
+            switch (action) {
+            case Action::Offline: start(Options::Offline, 0, {}); break;
+            case Action::Host: start(Options::Host, menu.port(), {}); break;
+            case Action::Join: start(Options::Join, menu.port(), menu.address()); break;
+            case Action::Resume: screen = Screen::Play; break;
+            case Action::Leave: back(); break;
+            case Action::Exit: ctx.quit = true; break;
+            default: break;
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "GameEngine: " << e.what() << std::endl;
+            back(e.what());
+        }
+    }
+
+    void receive() {
+        const auto generation = net.generation();
+        for (const auto& message : net.poll()) {
+            // A callback can leave the old session and start a different one.
+            if (net.generation() != generation) break;
+            if (net.mode() == Mode::Offline && message.kind != Kind::Disconnected) continue;
+            switch (message.kind) {
+            case Kind::Connected:
+                if (!scripts) load(config.scene);
+                screen = Screen::Play;
+                std::cout << "NET_CONNECTED slot=" << message.slot << std::endl;
+                break;
+            case Kind::Disconnected:
+                std::cout << "NET_DISCONNECTED " << message.data << std::endl;
+                if (scripts) scripts->networkMessage(message);
+                if (config.menu && interactive()) back(message.data);
+                else if (opts.start == Options::Join) throw std::runtime_error(message.data);
+                return;
+            case Kind::Joined: std::cout << "NET_JOIN slot=" << message.slot << std::endl; break;
+            case Kind::Left: std::cout << "NET_LEAVE slot=" << message.slot << std::endl; break;
+            case Kind::Restart:
+                load(config.scene);
+                std::cout << "NET_RESTART" << std::endl;
+                continue;
+            default: break;
+            }
+            if (scripts) scripts->networkMessage(message);
+        }
+    }
+
+    void update() {
+        if (net.mode() == Mode::Offline && (ctx.restart || !ctx.nextScene.empty())) {
             load(ctx.nextScene.empty() ? scene : ctx.nextScene);
-        replay.apply(ctx.input, frame);
+        } else if (ctx.restart && net.mode() == Mode::Hosting) {
+            net.restart();
+            load(config.scene);
+            std::cout << "NET_RESTART" << std::endl;
+        }
+        ctx.restart = false;
+        ctx.nextScene.clear();
         ctx.ui.clear();
         ctx.time += tick;
         scripts->update(static_cast<float>(tick));
-        ctx.input.pressed.clear();
-        ctx.input.released.clear();
-        ctx.input.dx = ctx.input.dy = 0;
         ctx.world.step(static_cast<float>(tick));
         // A callback may destroy a participant in subsequent contacts.
         auto contacts = ctx.world.contacts;
         for (auto [a,b] : contacts) {
             if (ctx.world.get(a) && ctx.world.get(b)) scripts->collision(a, b);
+        }
+        if (net.mode() == Mode::Hosting && ++snapshotTicks == 3) {
+            snapshotTicks = 0;
+            auto state = scripts->snapshot();
+            if (!state.empty()) net.snapshot(state);
         }
         audio.listener(ctx.world.camera.position, ctx.world.camera.yaw);
         if (ctx.headless || !opts.capture.empty()) audio.mix(48000 / 60);
@@ -182,6 +358,12 @@ public:
     explicit Session(const Options& options)
         : opts(options), config(opts.game), replay(opts.input) {
         ctx.root = opts.game;
+        if (!config.multiplayer && (opts.start == Options::Host || opts.start == Options::Join))
+            throw std::runtime_error("This game does not enable multiplayer");
+        ctx.network = &net;
+        ctx.networkEnabled = config.multiplayer;
+        if (config.multiplayer) std::cout << std::unitbuf;
+        if (config.multiplayer) ctx.content = contentId(ctx.root);
         ctx.world.meshes = std::make_shared<MeshCache>(ctx.root);
         ctx.headless = opts.headless;
         ctx.seed = opts.seed;
@@ -192,37 +374,79 @@ public:
             renderer.open(ctx.root, config.name, config.width, config.height, offscreen);
         audio.open(ctx.root, ctx.headless || offscreen);
         ctx.audio = &audio;
-        load(config.scene);
+        if (config.menu && interactive() && opts.start == Options::Automatic &&
+            !opts.frames && opts.input.empty()) {
+            screen = Screen::Main;
+            menu.main();
+        } else start(opts.start, opts.port, opts.address);
     }
 
     void run() {
         auto last = Clock::now();
         double backlog = tick;
         unsigned frame = 0;
-        const bool offline = ctx.headless || !opts.capture.empty();
         size_t updateCommands = ctx.ui.size();
         while (!ctx.quit && (!opts.frames || frame < opts.frames)) {
-            if (offline) backlog = tick;
-            else {
+            if (interactive()) {
+                ctx.input.pointer = screen != Screen::Play;
                 if (!renderer.poll(ctx.input)) break;
+            }
+            if (!interactive() && net.mode() == Mode::Offline) backlog = tick;
+            else {
                 auto now = Clock::now();
                 backlog += std::min(0.25, std::chrono::duration<double>(now - last).count());
                 last = now;
+                if (!interactive() && backlog < tick) {
+                    std::this_thread::sleep_for(std::chrono::duration<double>(tick - backlog));
+                    continue;
+                }
             }
             while (backlog >= tick && !ctx.quit && (!opts.frames || frame < opts.frames)) {
-                update(frame++);
+                if (ctx.networkEnabled) receive(); // continue processing graceful leave acknowledgements
+                if (scripts) replay.apply(ctx.input, frame);
+                bool wasMenu = screen != Screen::Play;
+                if (interactive() && config.menu) menuInput();
+                if (!interactive() && net.mode() != Mode::Offline && ctx.input.pressed.contains("escape"))
+                    ctx.quit = true;
+                std::set<std::string> held;
+                if (wasMenu || screen != Screen::Play) {
+                    // Simulation continues while a network participant is in the menu.
+                    held.swap(ctx.input.down);
+                    ctx.input.pressed.clear();
+                    ctx.input.released.clear();
+                    ctx.input.dx = ctx.input.dy = 0;
+                }
+                if (scripts) {
+                    update();
+                    ++frame;
+                } else ctx.ui.clear();
+                if (!held.empty()) held.swap(ctx.input.down);
+                ctx.input.pressed.clear();
+                ctx.input.released.clear();
+                ctx.input.text.clear();
+                ctx.input.dx = ctx.input.dy = 0;
                 updateCommands = ctx.ui.size();
                 backlog -= tick;
             }
             // Keep update-time HUD commands across faster render frames.
             ctx.ui.resize(updateCommands);
-            scripts->draw();
-            if (!offline || (!opts.capture.empty() && (ctx.quit || frame == opts.frames)))
+            if (scripts) scripts->draw();
+            if (screen != Screen::Play) menu.draw(ctx.ui, ctx.input.width, ctx.input.height);
+            else if (net.mode() == Mode::Hosting && (ctx.time < 8 || ctx.input.down.contains("tab"))) {
+                float y = 80;
+                for (const auto& ip : addresses) {
+                    ctx.ui.push_back({Draw::Text, 18, y, 0, 0, 1, {0.4f,1,0.9f,1},
+                                      "HOST  " + ip + ":" + std::to_string(net.port())});
+                    y += 14;
+                }
+            }
+            if (interactive() || (!opts.capture.empty() && (ctx.quit || frame == opts.frames)))
                 renderer.draw(ctx.world, ctx.ui);
         }
         if (!opts.capture.empty() && !renderer.captureBmp(opts.capture))
             throw std::runtime_error("Cannot save " + utf8(opts.capture));
-        scripts->stop();
+        unload();
+        net.leave();
         std::cout << "Finished " << config.name << " after " << frame << " ticks\n";
     }
 };
@@ -234,6 +458,8 @@ int wmain(int argc, wchar_t** argv) {
         if (opts.help) {
             std::cout << "GameEngine [--game FOLDER] [--headless] [--frames N] [--seed N]\n"
                          "           [--input events.json] [--capture frame.bmp]\n"
+                         "           [--offline | --host | --join IPv4[:port]] [--port N]\n"
+                         "Network games use UDP port 7777 by default.\n"
                          "Defaults to game.json beside the executable or the packaged Arena.\n"
                          "Headless runs stop after 36000 ticks unless --frames is supplied.\n";
             return 0;
