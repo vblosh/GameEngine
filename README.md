@@ -2,6 +2,8 @@
 
 Run a 3D game from a folder of Lua 5.4 scripts, JSON scenes and assets. The Windows x64 player contains the interpreter, shaders, rendering, collision, input and sound code. It requires no separate engine installation, original game files, build tools or network access.
 
+See the [engine review and open-source comparison](docs/EngineReview.md) for current capabilities, limitations and development priorities.
+
 ## Play
 
 Double-click **GameEngine.exe** and choose **Single Player**, **Host Game** or **Join Game**. Up to four people can play Relay Arena on a LAN or VPN. See [multiplayer setup and shortcuts](docs/Multiplayer.md). Use WASD to move, the mouse to look, left and right buttons to fire, Space to jump, and Tab for scores. Escape quits offline or opens the network match menu. To explore the noncombat sample, run this from PowerShell in the extracted package.
