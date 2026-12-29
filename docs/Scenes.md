@@ -56,7 +56,7 @@ contact pairs with the dynamic body first, including swept trigger crossings.
 Add `"animation": { "clip": "Idle", "loop": true, "speed": 1 }` to an
 entity to start the named clip as soon as the scene loads. `clip` is required
 and must match a clip in the entity's mesh. `loop` defaults to `true` and
-`speed` defaults to `1`. Skeletal animation changes the visual pose. The
+the nonnegative `speed` multiplier defaults to `1`. Skeletal animation changes the visual pose. The
 entity's collision box follows its position and size.
 
 Each edge joins two zero-based waypoint indices in both directions. Pathfinding

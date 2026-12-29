@@ -24,6 +24,7 @@ using standalone::render::createTexture;
 using standalone::render::makeAlphaBlend;
 
 constexpr unsigned lightLimit = 32;
+constexpr unsigned boneLimit = 128;
 constexpr std::string_view sceneShader = R"(
 struct Light {
     float3 position;
@@ -44,10 +45,21 @@ cbuffer Object : register(b1) {
     row_major float4x4 normals;
     float4 materialColor;
 };
+cbuffer Skin : register(b2) {
+    row_major float4x4 bonePositions[128];
+    row_major float4x4 boneNormals[128];
+};
 struct Vertex {
     float3 position : POSITION;
     float3 normal : NORMAL;
     float2 uv : TEXCOORD;
+};
+struct SkinnedVertex {
+    float3 position : POSITION;
+    float3 normal : NORMAL;
+    float2 uv : TEXCOORD;
+    uint4 joints : BLENDINDICES;
+    float4 weights : BLENDWEIGHT;
 };
 struct Fragment {
     float4 position : SV_Position;
@@ -58,14 +70,33 @@ struct Fragment {
 Texture2D baseTexture : register(t0);
 SamplerState filtering : register(s0);
 
-Fragment vsMain(Vertex vertex) {
+Fragment projectVertex(float4 localPosition, float3 localNormal, float2 uv) {
     Fragment output;
-    float4 position = mul(float4(vertex.position, 1), world);
+    float4 position = mul(localPosition, world);
     output.position = mul(position, viewProjection);
     output.worldPosition = position.xyz;
-    output.normal = mul(float4(vertex.normal, 0), normals).xyz;
-    output.uv = vertex.uv;
+    output.normal = mul(float4(localNormal, 0), normals).xyz;
+    output.uv = uv;
     return output;
+}
+
+Fragment vsMain(Vertex vertex) {
+    return projectVertex(float4(vertex.position, 1), vertex.normal, vertex.uv);
+}
+
+Fragment vsSkinned(SkinnedVertex vertex) {
+    float4 position = 0;
+    float3 normal = 0;
+    [unroll]
+    for (uint i = 0; i < 4; ++i) {
+        float weight = vertex.weights[i];
+        if (weight > 0) {
+            uint joint = vertex.joints[i];
+            position += weight * mul(float4(vertex.position, 1), bonePositions[joint]);
+            normal += weight * mul(float4(vertex.normal, 0), boneNormals[joint]).xyz;
+        }
+    }
+    return projectVertex(position, normal, vertex.uv);
 }
 
 float4 psMain(Fragment fragment) : SV_Target {
@@ -113,11 +144,19 @@ struct ObjectConstants {
     Color color;
 };
 
+struct SkinConstants {
+    std::array<XMFLOAT4X4, boneLimit> positions;
+    std::array<XMFLOAT4X4, boneLimit> normals;
+};
+
 static_assert(sizeof(Vertex) == 32);
+static_assert(sizeof(Influence) == 24);
+static_assert(offsetof(Influence, weights) == 8);
 static_assert(sizeof(SceneLight) == 32);
 static_assert(offsetof(SceneConstants, lights) == 112);
 static_assert(sizeof(SceneConstants) % 16 == 0);
 static_assert(sizeof(ObjectConstants) == 144);
+static_assert(sizeof(SkinConstants) == 16384);
 
 struct Texture {
     ComPtr<ID3D11ShaderResourceView> view;
@@ -127,7 +166,9 @@ struct Texture {
 struct Geometry {
     ComPtr<ID3D11Buffer> vertices;
     ComPtr<ID3D11Buffer> indices;
+    ComPtr<ID3D11Buffer> influences;
     UINT indexCount = 0;
+    int skin = -1;
     Vec center;
     Texture texture;
     Color color;
@@ -136,6 +177,7 @@ struct Geometry {
 struct Job {
     const Geometry* geometry;
     const Texture* texture;
+    const std::vector<Mat4>* palette;
     ObjectConstants object;
     float sortDepth;
     bool mirrored;
@@ -233,6 +275,23 @@ ComPtr<ID3D11Buffer> constants(ID3D11Device* device, UINT bytes) {
     return buffer;
 }
 
+SkinConstants skinConstants(const std::vector<Mat4>& palette) {
+    using namespace DirectX;
+    if (palette.empty() || palette.size() > boneLimit) throw std::runtime_error("Invalid render bone palette size");
+    SkinConstants skin{};
+    for (size_t i = 0; i < palette.size(); ++i) {
+        // Column-major storage already has the row ordering of the equivalent row-vector matrix.
+        skin.positions[i] = XMFLOAT4X4(palette[i].data());
+        auto linear = XMLoadFloat4x4(&skin.positions[i]);
+        linear.r[3] = XMVectorSet(0, 0, 0, 1);
+        XMVECTOR determinant;
+        const auto inverse = XMMatrixInverse(&determinant, linear);
+        const auto normal = XMVectorGetX(determinant) != 0 ? XMMatrixTranspose(inverse) : linear;
+        XMStoreFloat4x4(&skin.normals[i], normal);
+    }
+    return skin;
+}
+
 }
 
 struct Renderer::Impl {
@@ -240,10 +299,10 @@ struct Renderer::Impl {
     std::unique_ptr<Canvas2D> canvas;
     Path root;
     bool offscreen = false;
-    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11VertexShader> vs, skinnedVs;
     ComPtr<ID3D11PixelShader> ps;
-    ComPtr<ID3D11InputLayout> layout;
-    ComPtr<ID3D11Buffer> sceneBuffer, objectBuffer;
+    ComPtr<ID3D11InputLayout> layout, skinnedLayout;
+    ComPtr<ID3D11Buffer> sceneBuffer, objectBuffer, skinBuffer;
     ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11DepthStencilState> writeDepth, readDepth;
     ComPtr<ID3D11RasterizerState> raster, mirroredRaster;
@@ -259,7 +318,7 @@ struct Renderer::Impl {
     Texture uploadTexture(const Image& image);
     Geometry uploadGeometry(const Primitive& primitive);
     const Texture& texture(const std::string& path);
-    const std::vector<Geometry>& mesh(const std::string& path);
+    const std::vector<Geometry>& mesh(const Entity& entity, MeshCache* assetCache);
     void buildJobs(const World& world);
     void drawJobs(const std::vector<Job>& jobs);
 };
@@ -292,6 +351,14 @@ Geometry Renderer::Impl::uploadGeometry(const Primitive& primitive) {
                                         primitive.vertices.size() * sizeof(Vertex), D3D11_BIND_VERTEX_BUFFER);
     geometry.indices = immutableBuffer(device, primitive.indices.data(),
                                        primitive.indices.size() * sizeof(uint32_t), D3D11_BIND_INDEX_BUFFER);
+    geometry.skin = primitive.skin;
+    if (geometry.skin >= 0) {
+        if (primitive.influences.size() != primitive.vertices.size()) {
+            throw std::runtime_error("Invalid render bone influence count");
+        }
+        geometry.influences = immutableBuffer(device, primitive.influences.data(),
+            primitive.influences.size() * sizeof(Influence), D3D11_BIND_VERTEX_BUFFER);
+    }
     geometry.indexCount = static_cast<UINT>(primitive.indices.size());
     geometry.color = primitive.color;
     if (primitive.texture) geometry.texture = uploadTexture(*primitive.texture);
@@ -315,24 +382,31 @@ const Texture& Renderer::Impl::texture(const std::string& path) {
     return textures.emplace(path, uploadTexture(loadImage(assetPath(path)))).first->second;
 }
 
-const std::vector<Geometry>& Renderer::Impl::mesh(const std::string& path) {
-    if (const auto found = meshes.find(path); found != meshes.end()) return found->second;
+const std::vector<Geometry>& Renderer::Impl::mesh(const Entity& entity, MeshCache* assetCache) {
+    if (const auto found = meshes.find(entity.mesh); found != meshes.end()) return found->second;
+    std::shared_ptr<const Mesh> asset;
+    if (!entity.animator) {
+        asset = assetCache ? assetCache->get(entity.mesh) : std::make_shared<Mesh>(loadMesh(assetPath(entity.mesh)));
+    }
+    const Mesh& source = entity.animator ? entity.animator->mesh() : *asset;
     std::vector<Geometry> geometry;
-    const auto asset = loadMesh(assetPath(path));
-    for (const auto& primitive : asset.primitives) {
+    for (const auto& primitive : source.primitives) {
         if (!primitive.vertices.empty() && !primitive.indices.empty()) {
             geometry.push_back(uploadGeometry(primitive));
         }
     }
-    return meshes.emplace(path, std::move(geometry)).first->second;
+    return meshes.emplace(entity.mesh, std::move(geometry)).first->second;
 }
 
 void Renderer::Impl::setup() {
     auto* device = surface.device();
     const auto vertexShader = compileShader(sceneShader, "vsMain", "vs_4_0");
+    const auto skinShader = compileShader(sceneShader, "vsSkinned", "vs_4_0");
     const auto pixelShader = compileShader(sceneShader, "psMain", "ps_4_0");
     check(device->CreateVertexShader(vertexShader->GetBufferPointer(), vertexShader->GetBufferSize(),
           nullptr, vs.GetAddressOf()), "Create scene vertex shader");
+    check(device->CreateVertexShader(skinShader->GetBufferPointer(), skinShader->GetBufferSize(),
+          nullptr, skinnedVs.GetAddressOf()), "Create skinned scene vertex shader");
     check(device->CreatePixelShader(pixelShader->GetBufferPointer(), pixelShader->GetBufferSize(),
           nullptr, ps.GetAddressOf()), "Create scene pixel shader");
     constexpr D3D11_INPUT_ELEMENT_DESC descriptions[]{
@@ -341,8 +415,15 @@ void Renderer::Impl::setup() {
         {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, u), D3D11_INPUT_PER_VERTEX_DATA, 0}};
     check(device->CreateInputLayout(descriptions, ARRAYSIZE(descriptions), vertexShader->GetBufferPointer(),
           vertexShader->GetBufferSize(), layout.GetAddressOf()), "Create scene input layout");
+    constexpr D3D11_INPUT_ELEMENT_DESC skinnedDescriptions[]{
+        descriptions[0], descriptions[1], descriptions[2],
+        {"BLENDINDICES", 0, DXGI_FORMAT_R16G16B16A16_UINT, 1, offsetof(Influence, joints), D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"BLENDWEIGHT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, offsetof(Influence, weights), D3D11_INPUT_PER_VERTEX_DATA, 0}};
+    check(device->CreateInputLayout(skinnedDescriptions, ARRAYSIZE(skinnedDescriptions), skinShader->GetBufferPointer(),
+          skinShader->GetBufferSize(), skinnedLayout.GetAddressOf()), "Create skinned scene input layout");
     sceneBuffer = constants(device, sizeof(SceneConstants));
     objectBuffer = constants(device, sizeof(ObjectConstants));
+    skinBuffer = constants(device, sizeof(SkinConstants));
 
     D3D11_DEPTH_STENCIL_DESC depth{};
     depth.DepthEnable = TRUE;
@@ -401,13 +482,15 @@ void Renderer::Impl::buildJobs(const World& world) {
                 XMVectorSet(geometry.center.x, geometry.center.y, geometry.center.z, 1), transform));
             const Vec fromCamera = Vec{center.x, center.y, center.z} - world.camera.position;
             auto& target = constants.color.a < 1 || material->transparent ? transparent : opaque;
-            target.push_back({&geometry, material, constants, fromCamera.dot(viewDirection),
+            const auto* palette = geometry.skin >= 0 && entity.animator ?
+                &entity.animator->palette(static_cast<unsigned>(geometry.skin)) : nullptr;
+            target.push_back({&geometry, material, palette, constants, fromCamera.dot(viewDirection),
                               entity.size.x * entity.size.y * entity.size.z < 0});
         };
         if (entity.mesh.empty()) {
             enqueue(cube);
         } else {
-            for (const auto& primitive : mesh(entity.mesh)) enqueue(primitive);
+            for (const auto& primitive : mesh(entity, world.meshes.get())) enqueue(primitive);
         }
     }
     std::stable_sort(transparent.begin(), transparent.end(),
@@ -416,13 +499,29 @@ void Renderer::Impl::buildJobs(const World& world) {
 
 void Renderer::Impl::drawJobs(const std::vector<Job>& jobs) {
     auto* ctx = surface.context();
-    constexpr UINT stride = sizeof(Vertex), offset = 0;
+    constexpr UINT strides[]{sizeof(Vertex), sizeof(Influence)};
+    constexpr UINT offsets[]{0, 0};
     const Geometry* last = nullptr;
+    const std::vector<Mat4>* lastPalette = nullptr;
+    bool skinned = false;
     for (const auto& job : jobs) {
+        const bool usesSkin = job.palette != nullptr;
+        if (!last || usesSkin != skinned) {
+            ctx->IASetInputLayout(usesSkin ? skinnedLayout.Get() : layout.Get());
+            ctx->VSSetShader(usesSkin ? skinnedVs.Get() : vs.Get(), nullptr, 0);
+            skinned = usesSkin;
+        }
         if (job.geometry != last) {
-            ctx->IASetVertexBuffers(0, 1, job.geometry->vertices.GetAddressOf(), &stride, &offset);
+            ID3D11Buffer* buffers[]{job.geometry->vertices.Get(), job.geometry->influences.Get()};
+            ctx->IASetVertexBuffers(0, ARRAYSIZE(buffers), buffers, strides, offsets);
             ctx->IASetIndexBuffer(job.geometry->indices.Get(), DXGI_FORMAT_R32_UINT, 0);
             last = job.geometry;
+        }
+        if (usesSkin && job.palette != lastPalette) {
+            const auto skin = skinConstants(*job.palette);
+            ctx->UpdateSubresource(skinBuffer.Get(), 0, nullptr, &skin, 0, 0);
+            ctx->VSSetConstantBuffers(2, 1, skinBuffer.GetAddressOf());
+            lastPalette = job.palette;
         }
         ctx->UpdateSubresource(objectBuffer.Get(), 0, nullptr, &job.object, 0, 0);
         ctx->PSSetShaderResources(0, 1, job.texture->view.GetAddressOf());
@@ -486,9 +585,7 @@ void Renderer::draw(const World& world, const std::vector<Draw>& ui) {
     ID3D11Buffer* buffers[]{p->sceneBuffer.Get(), p->objectBuffer.Get()};
     ctx->VSSetConstantBuffers(0, ARRAYSIZE(buffers), buffers);
     ctx->PSSetConstantBuffers(0, ARRAYSIZE(buffers), buffers);
-    ctx->IASetInputLayout(p->layout.Get());
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ctx->VSSetShader(p->vs.Get(), nullptr, 0);
     ctx->PSSetShader(p->ps.Get(), nullptr, 0);
     ctx->PSSetSamplers(0, 1, p->sampler.GetAddressOf());
     ctx->OMSetDepthStencilState(p->writeDepth.Get(), 0);

@@ -118,6 +118,35 @@ void layers() {
     check(near(animator.bonePosition(actor, "Hand"), {3.5f, 0, 3}), "overlay fades out after its endpoint");
     animator.advance(0.25f);
     check(near(animator.bonePosition(actor, "Hand"), {4, 0, 1}), "overlay releases back to the advancing base clip");
+
+    animator.setSpeed(0);
+    animator.overlay("Reach", "Arm", 0.25f);
+    animator.pause(true);
+    animator.advance(1);
+    check(near(animator.bonePosition(actor, "Hand"), {4, 0, 1}), "pause also freezes the overlay");
+    animator.pause(false);
+    animator.advance(0.25f);
+    check(near(animator.bonePosition(actor, "Hand"), {4, 0, 5}), "overlay has its own playback speed");
+    animator.advance(2);
+    check(near(animator.bonePosition(actor, "Hand"), {4, 0, 1}), "overlay expires while the base stays frozen");
+}
+
+void hierarchy() {
+    auto mesh = std::make_shared<Mesh>();
+    mesh->nodes = {{"Hand", 2, {0, 0, 1}}, {"Root"}, {"Arm", 1, {0, 1, 0}}};
+    mesh->nodes[1].matrix[13] = 3;
+    Animator animator(mesh);
+    Entity actor;
+    check(near(animator.bonePosition(actor, "Hand"), {1, 0, 4}),
+          "parent nodes may follow children and use matrix transforms");
+
+    auto ambiguous = std::make_shared<Mesh>(*mesh);
+    ambiguous->nodes.push_back({"Hand"});
+    Animator duplicate(ambiguous);
+    bool rejected = false;
+    try { duplicate.bonePosition(actor, "Hand"); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "duplicate bone names are ambiguous");
 }
 } // namespace
 
@@ -126,6 +155,7 @@ int main() {
         playback();
         interpolation();
         layers();
+        hierarchy();
         std::cout << "Skeletal playback, interpolation, crossfade, overlay and palette checks passed\n";
         return 0;
     } catch (const std::exception& error) {

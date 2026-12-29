@@ -573,19 +573,59 @@ class Importer {
         return images.emplace(source, std::make_shared<Image>(std::move(decoded))).first->second;
     }
 
-    void addPrimitive(const Json& item, const Transform& world) {
+    std::vector<Influence> loadInfluences(const Json& attributes, size_t count, size_t jointCount) const {
+        for (auto attr = attributes.begin(); attr != attributes.end(); ++attr) {
+            const auto& name = attr.key();
+            require(!(name.starts_with("JOINTS_") || name.starts_with("WEIGHTS_")) ||
+                    name == "JOINTS_0" || name == "WEIGHTS_0", "glTF skin exceeds four influences per vertex");
+        }
+        require(attributes.contains("JOINTS_0") && attributes.contains("WEIGHTS_0"),
+                "Skinned glTF primitive requires JOINTS_0 and WEIGHTS_0");
+        const auto joints = accessor(number(attributes.at("JOINTS_0")), "VEC4", 4);
+        const auto weights = accessor(number(attributes.at("WEIGHTS_0")), "VEC4", 4);
+        require(joints.count == count && joints.unsignedSmall() && !joints.normalized, "Invalid glTF joint accessor");
+        require(weights.count == count && (weights.floating() || (weights.unsignedSmall() && weights.normalized)),
+                "Invalid glTF weight accessor");
+
+        std::vector<Influence> influences(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto& influence = influences[i];
+            double sum = 0;
+            for (size_t k = 0; k < influence.joints.size(); ++k) {
+                const auto joint = joints.bits(i, k);
+                const auto weight = weights.scalar(i, k);
+                require(joint < jointCount, "glTF vertex joint exceeds skin joint count");
+                require(weight >= 0, "Negative glTF joint weight");
+                if (weight > 0) {
+                    for (size_t prior = 0; prior < k; ++prior) {
+                        require(influence.weights[prior] == 0 || influence.joints[prior] != joint,
+                                "Duplicate weighted glTF joint on vertex");
+                    }
+                }
+                influence.joints[k] = static_cast<uint16_t>(joint);
+                influence.weights[k] = weight;
+                sum += weight;
+            }
+            require(sum > 0, "glTF skin vertex has no positive joint weights");
+            for (auto& weight : influence.weights) weight = static_cast<float>(weight / sum);
+        }
+        return influences;
+    }
+
+    void addPrimitive(const Json& item, const Transform& world, int skin) {
         require(number(item, "mode", 4) == 4, "Expected glTF triangle-list primitive");
         const auto& attributes = item.at("attributes");
         const auto positions = accessor(number(attributes.at("POSITION")), "VEC3", 3);
-        require(positions.componentType == 5126 && !positions.normalized, "Expected floating-point glTF positions");
+        require(positions.floating(), "Expected floating-point glTF positions");
         std::optional<Accessor> normals;
         if (attributes.contains("NORMAL")) {
             normals = accessor(number(attributes.at("NORMAL")), "VEC3", 3);
-            require(normals->count == positions.count && normals->componentType == 5126 && !normals->normalized,
-                    "Invalid glTF normal accessor");
+            require(normals->count == positions.count && normals->floating(), "Invalid glTF normal accessor");
         }
 
         Primitive primitive;
+        primitive.skin = skin;
+        if (skin >= 0) primitive.influences = loadInfluences(attributes, positions.count, mesh.skins[skin].joints.size());
         size_t uvChannel = 0;
         if (item.contains("material")) {
             const auto& material = get("materials", number(item.at("material")));
@@ -606,9 +646,7 @@ class Importer {
         std::optional<Accessor> uv;
         if (attributes.contains(uvAttribute)) {
             uv = accessor(number(attributes.at(uvAttribute)), "VEC2", 2);
-            const auto type = uv->componentType;
-            const bool validUv = (type == 5126 && !uv->normalized) ||
-                                 ((type == 5121 || type == 5123) && uv->normalized);
+            const bool validUv = uv->floating() || (uv->unsignedSmall() && uv->normalized);
             require(uv->count == positions.count && validUv, "Invalid glTF texture coordinate accessor");
         }
         require(!primitive.texture || uv.has_value(), "Textured glTF primitive has no matching texture coordinates");
@@ -627,7 +665,8 @@ class Importer {
         std::optional<Accessor> indices;
         if (item.contains("indices")) {
             indices = accessor(number(item.at("indices")), "SCALAR", 1);
-            require(indices->componentType != 5126 && !indices->normalized, "Invalid glTF index accessor");
+            require((indices->unsignedSmall() || indices->componentType == 5125) && !indices->normalized,
+                    "Invalid glTF index accessor");
         }
         const size_t count = indices ? indices->count : positions.count;
         require(count % 3 == 0, "glTF triangle index count is not a multiple of three");
@@ -647,6 +686,7 @@ class Importer {
             const auto splitIndex = static_cast<uint32_t>(primitive.vertices.size());
             vertex.normal = normal;
             primitive.vertices.push_back(vertex);
+            if (skin >= 0) primitive.influences.push_back(primitive.influences[index]);
             return splitIndex;
         };
         for (size_t i = 0; i < count; i += 3) {
@@ -671,10 +711,10 @@ class Importer {
         mesh.primitives.push_back(std::move(primitive));
     }
 
-    void addMesh(const Json& item, const Transform& world) {
+    void addMesh(const Json& item, const Transform& world, int skin = -1) {
         const auto& primitives = item.at("primitives");
         require(primitives.is_array(), "Expected an array of glTF primitives");
-        for (const auto& primitive : primitives) addPrimitive(primitive, world);
+        for (const auto& primitive : primitives) addPrimitive(primitive, world, skin);
     }
 
     void addScene(const Json& scene) {
@@ -693,12 +733,28 @@ class Importer {
             require(seen.insert(index).second, "Repeated or cyclic glTF scene node");
             const auto& node = get("nodes", index);
             const Transform world = parent * getTransform(node);
-            if (node.contains("mesh")) addMesh(get("meshes", number(node.at("mesh"))), world);
+            if (node.contains("skin")) {
+                require(node.contains("mesh"), "glTF node references a skin without a mesh");
+                const auto skin = loadSkin(number(node.at("skin")));
+                // The joint hierarchy supplies the world transform for skinned vertices.
+                addMesh(get("meshes", number(node.at("mesh"))), {}, skin);
+            } else if (node.contains("mesh")) {
+                addMesh(get("meshes", number(node.at("mesh"))), world);
+            }
             if (node.contains("children")) {
                 const auto& children = node.at("children");
                 require(children.is_array(), "Expected an array of glTF child nodes");
                 for (auto it = children.rbegin(); it != children.rend(); ++it) pending.push_back({number(*it), world});
             }
+        }
+        if (!mesh.skins.empty()) {
+            for (const auto& root : nodes) {
+                require(mesh.nodes[number(root)].parent == -1, "glTF scene root is also a child node");
+            }
+            for (const auto& skin : mesh.skins) {
+                for (auto joint : skin.joints) require(seen.contains(joint), "glTF skin joint is outside the active scene");
+            }
+            loadClips();
         }
     }
 

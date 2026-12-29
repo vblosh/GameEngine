@@ -29,7 +29,9 @@ void checkPng(const ge::Image& image) {
 
 void checkMesh(const ge::Mesh& mesh) {
     require(mesh.primitives.size() == 1, "active glTF scene");
+    require(mesh.nodes.empty() && mesh.skins.empty() && mesh.clips.empty(), "static glTF has no rig");
     const auto& primitive = mesh.primitives.front();
+    require(primitive.skin == -1 && primitive.influences.empty(), "static glTF has no vertex influences");
     require(primitive.vertices.size() == 3, "glTF vertex count");
     require(primitive.indices == std::vector<uint32_t>{0, 2, 1}, "glTF index winding");
     const auto& a = primitive.vertices[0];
@@ -56,14 +58,15 @@ void appendWord(Bytes& bytes, uint32_t word) {
 struct SkinFixture {
     Json document = Json::parse(R"({
         "asset": {"version": "2.0"},
-        "scenes": [{"nodes": [0, 3]}],
+        "scenes": [{"nodes": [0, 4]}],
         "nodes": [
-            {"matrix": [1,0,0,0, 0,1,0,0, 0,0,1,0, 2,0,0,1], "children": [1]},
-            {"translation": [0, 1, 0], "children": [2]},
-            {"translation": [0, 0, 1]},
-            {"mesh": 0, "skin": 0, "translation": [100, 0, 0]}
+            {"name": "Rig", "matrix": [1,0,0,0, 0,1,0,0, 0,0,1,0, 2,0,0,1], "children": [1]},
+            {"name": "Root", "translation": [0, 1, 0], "children": [2]},
+            {"name": "Tip", "translation": [0, 0, 1]},
+            {"mesh": 0, "skin": 0, "translation": [100, 0, 0]},
+            {"translation": [0, 100, 0], "children": [3]}
         ],
-        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}}]}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}, "indices": 8}]}],
         "skins": [{"joints": [2, 1], "skeleton": 0, "inverseBindMatrices": 3}],
         "animations": [{"name": "Move", "samplers": [
             {"input": 4, "output": 5, "interpolation": "STEP"},
@@ -94,15 +97,20 @@ struct SkinFixture {
     }
 
     SkinFixture() {
-        addFloats("VEC3", 3, {0, 0, 0, 1, 0, 0, 0, 1, 0});
-        addAccessor("VEC4", 3, 5121, false, {0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0});
-        addAccessor("VEC4", 3, 5121, true, {255, 0, 0, 0, 127, 128, 0, 0, 0, 255, 0, 0});
+        addFloats("VEC3", 4, {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1});
+        document["accessors"][0]["min"] = {0, 0, 0};
+        document["accessors"][0]["max"] = {1, 1, 1};
+        addAccessor("VEC4", 4, 5121, false, {0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0});
+        addAccessor("VEC4", 4, 5121, true, {255, 0, 0, 0, 127, 128, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0});
         addFloats("MAT4", 2, {1,0,0,0, 0,1,0,0, 0,0,1,0, -2,-1,-1,1,
                               1,0,0,0, 0,1,0,0, 0,0,1,0, -2,-1,0,1});
         addFloats("SCALAR", 2, {0, 2});
+        document["accessors"][4]["min"] = {0};
+        document["accessors"][4]["max"] = {2};
         addFloats("VEC3", 2, {0, 1, 0, 3, 4, 5});
         addFloats("VEC4", 2, {0, 0, 0, 1, 0, 1, 0, 0});
         addFloats("VEC3", 6, {0,0,0, 1,1,1, 0,1,0, 0,1,0, 1,2,1, 0,0,0});
+        addAccessor("SCALAR", 6, 5121, false, {0, 1, 2, 0, 3, 1});
     }
 
     ge::Mesh load(const ge::Path& path) const {
@@ -142,6 +150,83 @@ void checkSkin() {
     const auto mesh = fixture.load(file.path);
     const auto& primitive = mesh.primitives.at(0);
     require(primitive.vertices.at(0).position.length() < 0.0001f, "skinned mesh uses bind-local vertices");
+    require(primitive.vertices.at(1).position.y == -1 && primitive.vertices.at(3).position.x == 1,
+            "skinned mesh uses engine axes");
+    require(primitive.skin == 0 && primitive.influences.size() == 6 && primitive.vertices.size() == 6,
+            "skinned flat-normal splits have influences");
+    const auto& mixed = primitive.influences.at(1);
+    const auto& split = primitive.influences.at(primitive.indices.at(4));
+    require(mixed.joints == std::array<uint16_t, 4>{0, 1, 0, 0} && std::abs(mixed.weights[0] - 127.0f / 255) < 0.0001f &&
+            std::abs(mixed.weights[0] + mixed.weights[1] - 1) < 0.0001f && mixed.weights == split.weights,
+            "glTF normalized weights and joint indices");
+    require(mesh.nodes.at(2).parent == 1 && mesh.nodes.at(1).parent == 0 && mesh.nodes.at(0).parent == -1 &&
+            mesh.nodes.at(0).matrix[12] == 2 && mesh.nodes.at(2).name == "Tip", "glTF rig hierarchy and ancestor matrix");
+    const auto& skin = mesh.skins.at(0);
+    require(skin.joints == std::vector<unsigned>{2, 1} && skin.inverseBind.at(0)[14] == -1 &&
+            skin.inverseBind.at(1)[14] == 0, "glTF skin joint order and inverse bind matrices");
+    const auto& clip = mesh.clips.at(0);
+    require(clip.name == "Move" && clip.duration == 2 && clip.tracks.size() == 3, "glTF animation clip");
+    const auto& step = clip.tracks.at(0);
+    require(step.interpolation == ge::Track::Step && step.target == ge::Track::Translation && step.node == 1 &&
+            step.times == std::vector<float>{0, 2} && step.values.at(1) == ge::Float4{3, 4, 5, 0}, "glTF step track");
+    const auto& linear = clip.tracks.at(1);
+    require(linear.interpolation == ge::Track::Linear && linear.target == ge::Track::Rotation &&
+            linear.values.at(1) == ge::Float4{0, 1, 0, 0}, "glTF linear rotation track");
+    const auto& cubic = clip.tracks.at(2);
+    require(cubic.interpolation == ge::Track::Cubic && cubic.target == ge::Track::Scale && cubic.values.size() == 6 &&
+            cubic.values.at(2) == ge::Float4{0, 1, 0, 0} && cubic.values.at(4) == ge::Float4{1, 2, 1, 0},
+            "glTF cubic track values and tangents");
+
+    auto defaults = fixture;
+    defaults.document["skins"][0].erase("inverseBindMatrices");
+    defaults.document["animations"][0].erase("name");
+    const size_t quantized = defaults.document["accessors"].size();
+    defaults.addAccessor("VEC4", 2, 5120, true, {0, 0, 0, 127, 0, 128, 0, 0});
+    defaults.document["animations"][0]["samplers"][1]["output"] = quantized;
+    const auto withDefaults = defaults.load(file.path);
+    require(withDefaults.skins.at(0).inverseBind == std::vector<ge::Mat4>(2, ge::identity4), "default inverse bind matrices");
+    require(withDefaults.clips.at(0).name == "animation_0" &&
+            withDefaults.clips.at(0).tracks.at(1).values.at(1) == ge::Float4{0, -1, 0, 0},
+            "unnamed clip and signed normalized rotation");
+
+    auto mirrored = fixture;
+    mirrored.document["nodes"][0]["matrix"][0] = -1;
+    mirrored.document["skins"][0].erase("inverseBindMatrices");
+    const auto mirroredMesh = mirrored.load(file.path);
+    require(mirroredMesh.primitives.at(0).indices.at(1) == 1 &&
+            mirroredMesh.primitives.at(0).vertices.at(0).normal.x == 1, "mirrored skeleton winding and bind normal");
+    mirrored.document["nodes"][0]["matrix"][0] = 1;
+    mirrored.document["nodes"][1]["scale"] = {-1, 1, 1};
+    mirrored.document["skins"][0].erase("skeleton");
+    mirrored.document.erase("scenes");
+    require(mirrored.load(file.path).primitives.at(0).indices.at(1) == 1,
+            "scene-less skin mirrors at its lowest common ancestor");
+
+    auto invalid = fixture;
+    invalid.document["meshes"][0]["primitives"][0]["attributes"].erase("WEIGHTS_0");
+    requireError([&] { invalid.load(file.path); }, "accepted skin without weights");
+    invalid = fixture;
+    invalid.binary.at(invalid.document["bufferViews"][1]["byteOffset"].get<size_t>()) = 2;
+    requireError([&] { invalid.load(file.path); }, "accepted out-of-range vertex joint");
+    invalid = fixture;
+    invalid.binary.at(invalid.document["bufferViews"][2]["byteOffset"].get<size_t>()) = 0;
+    requireError([&] { invalid.load(file.path); }, "accepted all-zero vertex weights");
+    invalid = fixture;
+    invalid.document["skins"][0]["joints"] = {1, 1};
+    requireError([&] { invalid.load(file.path); }, "accepted duplicated joint nodes");
+    invalid = fixture;
+    invalid.document["nodes"][2]["children"] = {0};
+    requireError([&] { invalid.load(file.path); }, "accepted cyclic rig hierarchy");
+    invalid = fixture;
+    invalid.document["scenes"][0]["nodes"] = {4};
+    requireError([&] { invalid.load(file.path); }, "accepted skin with joints outside the active scene");
+    invalid = fixture;
+    invalid.document["animations"][0]["samplers"][0]["interpolation"] = "CUBICSPLINE";
+    requireError([&] { invalid.load(file.path); }, "accepted cubic track without tangents");
+    invalid = fixture;
+    const auto animation = invalid.document["animations"][0];
+    invalid.document["animations"].push_back(animation);
+    requireError([&] { invalid.load(file.path); }, "accepted ambiguous clip names");
 }
 }
 

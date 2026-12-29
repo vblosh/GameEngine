@@ -13,6 +13,11 @@ local teal = {0.29, 0.95, 0.86, 1.0}
 local amber = {1.00, 0.65, 0.28, 1.0}
 local red = {1.00, 0.36, 0.28, 1.0}
 local carbineImage = "ui/carbine.png"
+local gaitByDirection = {
+    "Walk", "ForwardRight", "Right", "BackwardRight",
+    "Backward", "BackwardLeft", "Left", "ForwardLeft",
+}
+local upperBody = {root = "Spine", fade = 0.05}
 local spawnPoints, pickups, actors, actorById, projectiles
 local winner, lastFrag, now, player, runBot, ambient, totals, effects
 local yaw, pitch, kick, muzzle, hitFlash, damageFlash, motion, walkBlend
@@ -46,41 +51,57 @@ end
 local function eyes(actor)
     return add(Entity.position(actor.body), v(0, 0, rules.eye))
 end
-local function showParts(actor, visible)
-    for _, part in ipairs(actor.parts) do Entity.setVisible(part.id, visible) end
-end
 local function paintActor(actor, position, angle)
-    local radians = math.rad(angle)
-    local cosine, sine = math.cos(radians), math.sin(radians)
-    for _, part in ipairs(actor.parts) do
-        local offset = part.offset
-        Entity.setPosition(part.id, add(position,
-            v(offset.x * cosine - offset.y * sine, offset.x * sine + offset.y * cosine, offset.z)))
-        Entity.setRotation(part.id, angle)
+    Entity.setPosition(actor.visual, sub(position, v(0, 0, rules.body[3] * 0.5)))
+    Entity.setRotation(actor.visual, angle)
+end
+
+local function playMotion(actor, clip, loop, speed, fade)
+    if actor.clip ~= clip or math.abs(actor.clipSpeed - speed) > 0.02 then
+        Animation.play(actor.visual, clip, {loop = loop, fade = fade, speed = speed, restart = false})
+        actor.clip, actor.clipSpeed = clip, speed
     end
 end
-local function newActor(name, color)
-    local actor = {name = name, color = color, score = 0, deaths = 0, parts = {}}
-    local uniform = {0.15, 0.24, 0.31, 1}
-    local armor = {0.32, 0.41, 0.49, 1}
-    local function part(label, x, y, z, size, tint)
-        local id = shape(name .. "-" .. label, v(0, 0, 0), size, tint)
-        actor.parts[#actor.parts + 1] = {id = id, offset = v(x, y, z)}
-    end
 
-    part("torso", 0, 0, 0.16, {0.47, 0.58, 0.57}, uniform)
-    part("plating", 0.245, 0, 0.22, {0.10, 0.47, 0.32}, color)
-    part("helmet", 0.035, 0, 0.64, {0.43, 0.44, 0.37}, armor)
-    part("visor", 0.258, 0, 0.67, {0.055, 0.37, 0.11}, color)
-    part("helmet-crown", 0.03, 0, 0.84, {0.29, 0.12, 0.065}, color)
-    for _, side in ipairs({-1, 1}) do
-        part("leg-" .. side, 0, side * 0.18, -0.42, {0.27, 0.24, 0.52}, armor)
-        part("boot-" .. side, 0.10, side * 0.18, -0.77, {0.47, 0.26, 0.23}, uniform)
-        part("shoulder-" .. side, 0.04, side * 0.385, 0.34, {0.40, 0.25, 0.27}, color)
-        part("arm-" .. side, 0.18, side * 0.38, 0.04, {0.45, 0.18, 0.32}, uniform)
+local function animateActor(actor)
+    local velocity = Entity.velocity(actor.body)
+    if not Physics.grounded(actor.body) then
+        if velocity.z > 0.1 then
+            actor.airborne = true
+            playMotion(actor, "Jump", false, 1, 0.08)
+            return
+        elseif actor.airborne or velocity.z < -0.5 then
+            actor.airborne = true
+            playMotion(actor, "Fall", true, 1, 0.10)
+            return
+        end
+    elseif actor.airborne then
+        actor.airborne = false
+        playMotion(actor, "Land", false, 1, 0.07)
+        return
     end
-    part("barrel", 0.53, 0.33, 0.19, {0.58, 0.16, 0.17}, armor)
-    part("barrel-light", 0.81, 0.33, 0.19, {0.058, 0.13, 0.11}, color)
+    if actor.clip == "Land" and not Animation.finished(actor.visual) then return end
+
+    local speed = length(flat(velocity))
+    if speed < 0.20 then
+        playMotion(actor, "Idle", true, 1, 0.15)
+    else
+        local direction = math.deg(math.atan(velocity.y, velocity.x)) - actor.angle
+        local clip = gaitByDirection[math.floor((direction + 22.5) / 45) % 8 + 1]
+        if clip == "Walk" and speed > rules.botCombatSpeed + 0.2 then clip = "Run" end
+        local normalSpeed = clip == "Run" and rules.botPursuitSpeed or rules.botCombatSpeed
+        playMotion(actor, clip, true, clamp(speed / normalSpeed, 0.35, 1.35), 0.15)
+    end
+end
+
+local function newActor(name, color, firstPerson)
+    local actor = {name = name, color = color, score = 0, deaths = 0}
+    if not firstPerson then
+        actor.visual = World.spawn{
+            name = "soldier-" .. name, mesh = "models/soldier.glb", size = {1, 1, 1},
+            color = color, solid = false, visible = false,
+        }
+    end
     actors[#actors + 1] = actor
     return actor
 end
@@ -113,8 +134,12 @@ local function respawn(actor)
     actor.target, actor.goal = nil, nil
     actor.strafe = math.random(0, 1) == 0 and -1 or 1
     actor.angle = math.deg(math.atan(-position.y, -position.x))
-    showParts(actor, actor ~= player)
-    paintActor(actor, position, actor.angle)
+    if actor.visual then
+        actor.clip, actor.airborne, actor.corpseVisible = nil, false, false
+        playMotion(actor, "Idle", true, 1, 0)
+        paintActor(actor, position, actor.angle)
+        Entity.setVisible(actor.visual, true)
+    end
     if actor == player then
         yaw, pitch = actor.angle, 0
         kick, damageFlash, hitFlash = 0, 0, 0
@@ -129,6 +154,17 @@ local function makeEffect(name, position, size, color, ttl)
     local id = shape(name, position, size, color)
     effects[#effects + 1] = {id = id, untilTime = now + ttl}
     return id
+end
+
+local function fireVisual(actor, clip, direction, tint)
+    if not actor.visual then return nil end
+    local angle = math.deg(math.atan(direction.y, direction.x))
+    paintActor(actor, Entity.position(actor.body), angle)
+    Animation.overlay(actor.visual, clip, upperBody)
+    local point = Animation.bonePosition(actor.visual, "Muzzle")
+    local flash = makeEffect("bot-muzzle-flash", point, {0.23, 0.13, 0.13}, tint, 0.055)
+    Entity.setRotation(flash, v(math.deg(math.atan(direction.z, length(flat(direction)))), angle, 0))
+    return point
 end
 
 local function endMatch(actor)
@@ -154,7 +190,10 @@ local function damage(actor, amount, attacker)
     elseif actor == player then
         sound("impact", 0.32)
     end
-    if actor.hp > 0 then return end
+    if actor.hp > 0 then
+        if actor.visual then Animation.overlay(actor.visual, "Hit", upperBody) end
+        return
+    end
 
     local position = Entity.position(actor.body)
     actorById[actor.body] = nil
@@ -163,7 +202,12 @@ local function damage(actor, amount, attacker)
     actor.deathTime = now
     actor.respawn = now + 1.65
     actor.deaths = actor.deaths + 1
-    showParts(actor, false)
+    if actor.visual then
+        paintActor(actor, position, actor.angle)
+        Animation.stop(actor.visual)
+        playMotion(actor, "Death", false, 1, 0)
+        actor.corpseVisible = true
+    end
     makeEffect("fighter-discharge", position, {0.95, 0.95, 1.2}, actor.color, 0.19)
     if attacker and attacker ~= actor then
         attacker.score = attacker.score + 1
@@ -188,10 +232,12 @@ local function firePulse(actor, direction)
     local start = actor == player and 0.72 or 0.55
     local cross = v(-direction.y, direction.x, 0)
     local offset = add(mul(cross, actor == player and 0.23 or 0.15), v(0, 0, -0.18))
-    local startPoint = add(add(origin, mul(direction, start)), offset)
+    local muzzlePoint = fireVisual(actor, "FirePulse", direction, white)
+    local startPoint = muzzlePoint or add(add(origin, mul(direction, start)), offset)
     local trace = sub(point, startPoint)
     local beamLength = length(trace)
-    if span > start + 0.12 then
+    local forwardLength = trace.x * direction.x + trace.y * direction.y + trace.z * direction.z
+    if (muzzlePoint and forwardLength > 0.12) or (not muzzlePoint and span > start + 0.12) then
         local id = makeEffect("pulse-trace", add(startPoint, mul(trace, 0.5)),
             {beamLength, 0.028, 0.028}, actor.color, 0.055)
         local angle = math.deg(math.atan(trace.y, trace.x))
@@ -220,6 +266,7 @@ local function fireOrb(actor, direction)
     projectiles[id] = {owner = actor, endTime = now + 2.4}
     sound("orb", actor == player and 0.61 or 0.28, origin)
     if actor == player then kick, muzzle = 24, 0.13 end
+    fireVisual(actor, "FireOrb", direction, amber)
     return true
 end
 
@@ -351,6 +398,7 @@ local function botThink(actor, position, origin)
 end
 
 local function botMove(actor, dt)
+    if actor.visual then animateActor(actor) end
     local position, origin = Entity.position(actor.body), eyes(actor)
     if now >= actor.nextPlan or (actor.target and not actor.target.body) then
         botThink(actor, position, origin)
@@ -436,6 +484,12 @@ local function update(dt)
     now = now + dt
     if Input.pressed("escape") then Game.quit() end
     if Input.pressed("r") or (winner and Input.pressed("enter")) then Game.restart() end
+    for _, actor in ipairs(actors) do
+        if actor.corpseVisible and Animation.finished(actor.visual) then
+            Entity.setVisible(actor.visual, false)
+            actor.corpseVisible = false
+        end
+    end
     if winner then return end
 
     kick = math.max(0, kick - dt * 114)
@@ -490,7 +544,7 @@ local function hud()
     local w, h = width / scale, height / scale
     local cx, cy = w / 2, h / 2
     for _, actor in ipairs(actors) do
-        if actor.body and actor ~= player then paintActor(actor, Entity.position(actor.body), actor.angle) end
+        if actor.body and actor.visual then paintActor(actor, Entity.position(actor.body), actor.angle) end
     end
 
     if player.body then
@@ -605,7 +659,7 @@ local function start()
     for i = 1, 6 do
         spawnPoints[i] = Entity.position(assert(World.find("spawn-" .. i), "Missing spawn marker " .. i))
     end
-    player = newActor("PILOT", teal)
+    player = newActor("PILOT", teal, true)
     newActor("VANTA", amber)
     newActor("KESTREL", {0.66, 0.63, 1.00, 1})
     newActor("ROOK", {1.00, 0.40, 0.52, 1})
