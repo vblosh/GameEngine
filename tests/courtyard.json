@@ -1,0 +1,16 @@
+[
+  {"frame": 0, "press": "w"},
+  {"frame": 0, "press": "a"},
+  {"frame": 89, "release": "a"},
+  {"frame": 173, "release": "w"},
+  {"frame": 173, "press": "d"},
+  {"frame": 237, "release": "d"},
+  {"frame": 237, "press": "w"},
+  {"frame": 298, "release": "w"},
+  {"frame": 298, "press": "s"},
+  {"frame": 359, "release": "s"},
+  {"frame": 359, "press": "d"},
+  {"frame": 423, "release": "d"},
+  {"frame": 423, "press": "s"},
+  {"frame": 509, "release": "s"}
+]

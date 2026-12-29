@@ -1,0 +1,515 @@
+#include "Canvas2D.hpp"
+#include "Engine.hpp"
+
+#include <DirectXMath.h>
+
+#include <algorithm>
+#include <array>
+#include <numbers>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace ge {
+
+namespace {
+
+using DirectX::XMFLOAT4X4;
+using DirectX::XMMATRIX;
+using standalone::render::Canvas2D;
+using standalone::render::ComPtr;
+using standalone::render::D3D11RenderDevice;
+using standalone::render::check;
+using standalone::render::compileShader;
+using standalone::render::createTexture;
+using standalone::render::makeAlphaBlend;
+
+constexpr unsigned lightLimit = 32;
+constexpr std::string_view sceneShader = R"(
+struct Light {
+    float3 position;
+    float radius;
+    float3 color;
+    float intensity;
+};
+cbuffer Scene : register(b0) {
+    row_major float4x4 viewProjection;
+    float4 camera;
+    float4 background;
+    uint lightCount;
+    float3 padding;
+    Light lights[32];
+};
+cbuffer Object : register(b1) {
+    row_major float4x4 world;
+    row_major float4x4 normals;
+    float4 materialColor;
+};
+struct Vertex {
+    float3 position : POSITION;
+    float3 normal : NORMAL;
+    float2 uv : TEXCOORD;
+};
+struct Fragment {
+    float4 position : SV_Position;
+    float3 worldPosition : TEXCOORD0;
+    float3 normal : TEXCOORD1;
+    float2 uv : TEXCOORD2;
+};
+Texture2D baseTexture : register(t0);
+SamplerState filtering : register(s0);
+
+Fragment vsMain(Vertex vertex) {
+    Fragment output;
+    float4 position = mul(float4(vertex.position, 1), world);
+    output.position = mul(position, viewProjection);
+    output.worldPosition = position.xyz;
+    output.normal = mul(float4(vertex.normal, 0), normals).xyz;
+    output.uv = vertex.uv;
+    return output;
+}
+
+float4 psMain(Fragment fragment) : SV_Target {
+    float4 base = baseTexture.Sample(filtering, fragment.uv) * materialColor;
+    float3 normal = normalize(fragment.normal);
+    float hemi = normal.z * 0.5 + 0.5;
+    float fill = saturate(dot(normal, normalize(float3(-0.65, -0.46, 1.0))));
+    float3 irradiance = lerp(float3(0.39, 0.42, 0.48), float3(0.63, 0.67, 0.73), hemi) + 0.19 * fill;
+    [loop]
+    for (uint i = 0; i < lightCount; ++i) {
+        float3 delta = lights[i].position - fragment.worldPosition;
+        float distanceSquared = dot(delta, delta);
+        float radiusSquared = lights[i].radius * lights[i].radius;
+        float falloff = saturate(1.0 - distanceSquared / radiusSquared);
+        float facing = saturate(dot(normal, delta * rsqrt(max(distanceSquared, 0.0001))));
+        irradiance += lights[i].color * (lights[i].intensity * falloff * falloff * (0.15 + 0.85 * facing));
+    }
+    float3 rgb = saturate(base.rgb * irradiance);
+    float distanceFromCamera = length(fragment.worldPosition - camera.xyz);
+    float haze = 0.60 * smoothstep(25.0, 85.0, distanceFromCamera);
+    return float4(lerp(rgb, background.rgb, haze), saturate(base.a));
+}
+)";
+
+struct SceneLight {
+    Vec position;
+    float radius;
+    Vec color;
+    float intensity;
+};
+
+struct SceneConstants {
+    XMFLOAT4X4 viewProjection;
+    Vec camera;
+    float cameraPadding = 0;
+    Color background;
+    unsigned lightCount = 0;
+    float lightPadding[3]{};
+    std::array<SceneLight, lightLimit> lights{};
+};
+
+struct ObjectConstants {
+    XMFLOAT4X4 world;
+    XMFLOAT4X4 normals;
+    Color color;
+};
+
+static_assert(sizeof(Vertex) == 32);
+static_assert(sizeof(SceneLight) == 32);
+static_assert(offsetof(SceneConstants, lights) == 112);
+static_assert(sizeof(SceneConstants) % 16 == 0);
+static_assert(sizeof(ObjectConstants) == 144);
+
+struct Texture {
+    ComPtr<ID3D11ShaderResourceView> view;
+    bool transparent = false;
+};
+
+struct Geometry {
+    ComPtr<ID3D11Buffer> vertices;
+    ComPtr<ID3D11Buffer> indices;
+    UINT indexCount = 0;
+    Vec center;
+    Texture texture;
+    Color color;
+};
+
+struct Job {
+    const Geometry* geometry;
+    const Texture* texture;
+    ObjectConstants object;
+    float sortDepth;
+    bool mirrored;
+};
+
+struct KeyBinding { const char* name; unsigned code; };
+constexpr KeyBinding keys[]{
+    {"space", VK_SPACE}, {"shift", VK_SHIFT}, {"ctrl", VK_CONTROL}, {"alt", VK_MENU},
+    {"up", VK_UP}, {"down", VK_DOWN}, {"left", VK_LEFT}, {"right", VK_RIGHT},
+    {"escape", VK_ESCAPE}, {"tab", VK_TAB}, {"enter", VK_RETURN}, {"backspace", VK_BACK},
+    {"mouse1", VK_LBUTTON}, {"mouse2", VK_RBUTTON}, {"mouse3", VK_MBUTTON},
+    {"f1", VK_F1}, {"f2", VK_F2}, {"f3", VK_F3}, {"f4", VK_F4},
+    {"f5", VK_F5}, {"f6", VK_F6}, {"f7", VK_F7}, {"f8", VK_F8},
+    {"f9", VK_F9}, {"f10", VK_F10}, {"f11", VK_F11}, {"f12", VK_F12}};
+
+constexpr float radians(float degrees) { return degrees * std::numbers::pi_v<float> / 180.0f; }
+
+Vec forward(float yaw, float pitch) {
+    return {std::cos(pitch) * std::cos(yaw), std::cos(pitch) * std::sin(yaw), std::sin(pitch)};
+}
+
+XMMATRIX rotation(Vec angles) {
+    using namespace DirectX;
+    return XMMatrixRotationX(radians(angles.z)) *
+           XMMatrixRotationY(-radians(angles.x)) *
+           XMMatrixRotationZ(radians(angles.y));
+}
+
+SceneConstants makeScene(const World& world, float aspect) {
+    using namespace DirectX;
+    const auto& camera = world.camera;
+    const float yaw = radians(camera.yaw);
+    const float pitch = radians(std::clamp(camera.pitch, -89.9f, 89.9f));
+    const Vec facing = forward(yaw, pitch);
+    const auto view = XMMatrixLookToLH(XMVectorSet(camera.position.x, camera.position.y, camera.position.z, 1),
+                                      XMVectorSet(facing.x, facing.y, facing.z, 0),
+                                      XMVectorSet(0, 0, 1, 0));
+    const float horizontal = radians(std::clamp(camera.fov, 20.0f, 150.0f));
+    const float vertical = 2.0f * std::atan(std::tan(horizontal * 0.5f) / aspect);
+    const auto projection = XMMatrixPerspectiveFovLH(vertical, aspect, 0.035f, 600.0f);
+    SceneConstants scene{};
+    XMStoreFloat4x4(&scene.viewProjection, view * projection);
+    scene.camera = camera.position;
+    scene.background = world.background;
+    for (const auto& light : world.lights) {
+        if (light.radius <= 0 || light.intensity <= 0 || light.color.a <= 0) continue;
+        scene.lights[scene.lightCount++] = {
+            light.position, light.radius, {light.color.r, light.color.g, light.color.b},
+            light.intensity * light.color.a};
+        if (scene.lightCount == lightLimit) break;
+    }
+    return scene;
+}
+
+Primitive box() {
+    Primitive cube;
+    const auto face = [&](Vec normal, Vec right, Vec up) {
+        const auto first = static_cast<uint32_t>(cube.vertices.size());
+        const Vec middle = normal * 0.5f;
+        right = right * 0.5f;
+        up = up * 0.5f;
+        cube.vertices.insert(cube.vertices.end(), {
+            {middle - right + up, normal, 0, 0}, {middle + right + up, normal, 1, 0},
+            {middle + right - up, normal, 1, 1}, {middle - right - up, normal, 0, 1}});
+        cube.indices.insert(cube.indices.end(), {first, first + 1, first + 2, first, first + 2, first + 3});
+    };
+    face({-1, 0, 0}, {0, 1, 0}, {0, 0, 1});
+    face({1, 0, 0}, {0, -1, 0}, {0, 0, 1});
+    face({0, -1, 0}, {-1, 0, 0}, {0, 0, 1});
+    face({0, 1, 0}, {1, 0, 0}, {0, 0, 1});
+    face({0, 0, -1}, {0, 1, 0}, {-1, 0, 0});
+    face({0, 0, 1}, {0, 1, 0}, {1, 0, 0});
+    return cube;
+}
+
+ComPtr<ID3D11Buffer> immutableBuffer(ID3D11Device* device, const void* data, size_t byteCount, UINT bind) {
+    if (byteCount == 0 || byteCount > UINT_MAX) throw std::runtime_error("Invalid geometry buffer size");
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = static_cast<UINT>(byteCount);
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = bind;
+    const D3D11_SUBRESOURCE_DATA content{data, 0, 0};
+    ComPtr<ID3D11Buffer> buffer;
+    check(device->CreateBuffer(&desc, &content, buffer.GetAddressOf()), "Create static geometry buffer");
+    return buffer;
+}
+
+ComPtr<ID3D11Buffer> constants(ID3D11Device* device, UINT bytes) {
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = bytes;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    ComPtr<ID3D11Buffer> buffer;
+    check(device->CreateBuffer(&desc, nullptr, buffer.GetAddressOf()), "Create scene constant buffer");
+    return buffer;
+}
+
+}
+
+struct Renderer::Impl {
+    D3D11RenderDevice surface;
+    std::unique_ptr<Canvas2D> canvas;
+    Path root;
+    bool offscreen = false;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11InputLayout> layout;
+    ComPtr<ID3D11Buffer> sceneBuffer, objectBuffer;
+    ComPtr<ID3D11SamplerState> sampler;
+    ComPtr<ID3D11DepthStencilState> writeDepth, readDepth;
+    ComPtr<ID3D11RasterizerState> raster, mirroredRaster;
+    ComPtr<ID3D11BlendState> blend;
+    Texture white;
+    Geometry cube;
+    std::unordered_map<std::string, Texture> textures;
+    std::unordered_map<std::string, std::vector<Geometry>> meshes;
+    std::vector<Job> opaque, transparent;
+
+    void setup();
+    Path assetPath(const std::string& path) const;
+    Texture uploadTexture(const Image& image);
+    Geometry uploadGeometry(const Primitive& primitive);
+    const Texture& texture(const std::string& path);
+    const std::vector<Geometry>& mesh(const std::string& path);
+    void buildJobs(const World& world);
+    void drawJobs(const std::vector<Job>& jobs);
+};
+
+Path Renderer::Impl::assetPath(const std::string& path) const {
+    const Path relative = std::u8string(path.begin(), path.end());
+    const auto candidate = std::filesystem::weakly_canonical(root / relative);
+    const auto remaining = candidate.lexically_relative(root);
+    if (relative.has_root_path() || remaining.empty() || *remaining.begin() == "..") {
+        throw std::runtime_error("Render asset path is outside the game directory: " + path);
+    }
+    return candidate;
+}
+
+Texture Renderer::Impl::uploadTexture(const Image& image) {
+    Texture result;
+    result.view = createTexture(surface.device(), surface.context(), image.width, image.height, image.rgba, true);
+    for (size_t i = 3; i < image.rgba.size(); i += 4) {
+        if (image.rgba[i] == 255) continue;
+        result.transparent = true;
+        break;
+    }
+    return result;
+}
+
+Geometry Renderer::Impl::uploadGeometry(const Primitive& primitive) {
+    Geometry geometry;
+    auto* device = surface.device();
+    geometry.vertices = immutableBuffer(device, primitive.vertices.data(),
+                                        primitive.vertices.size() * sizeof(Vertex), D3D11_BIND_VERTEX_BUFFER);
+    geometry.indices = immutableBuffer(device, primitive.indices.data(),
+                                       primitive.indices.size() * sizeof(uint32_t), D3D11_BIND_INDEX_BUFFER);
+    geometry.indexCount = static_cast<UINT>(primitive.indices.size());
+    geometry.color = primitive.color;
+    if (primitive.texture) geometry.texture = uploadTexture(*primitive.texture);
+
+    Vec minimum = primitive.vertices.front().position;
+    Vec maximum = minimum;
+    for (const auto& v : primitive.vertices) {
+        minimum.x = std::min(minimum.x, v.position.x);
+        minimum.y = std::min(minimum.y, v.position.y);
+        minimum.z = std::min(minimum.z, v.position.z);
+        maximum.x = std::max(maximum.x, v.position.x);
+        maximum.y = std::max(maximum.y, v.position.y);
+        maximum.z = std::max(maximum.z, v.position.z);
+    }
+    geometry.center = (minimum + maximum) * 0.5f;
+    return geometry;
+}
+
+const Texture& Renderer::Impl::texture(const std::string& path) {
+    if (const auto found = textures.find(path); found != textures.end()) return found->second;
+    return textures.emplace(path, uploadTexture(loadImage(assetPath(path)))).first->second;
+}
+
+const std::vector<Geometry>& Renderer::Impl::mesh(const std::string& path) {
+    if (const auto found = meshes.find(path); found != meshes.end()) return found->second;
+    std::vector<Geometry> geometry;
+    const auto asset = loadMesh(assetPath(path));
+    for (const auto& primitive : asset.primitives) {
+        if (!primitive.vertices.empty() && !primitive.indices.empty()) {
+            geometry.push_back(uploadGeometry(primitive));
+        }
+    }
+    return meshes.emplace(path, std::move(geometry)).first->second;
+}
+
+void Renderer::Impl::setup() {
+    auto* device = surface.device();
+    const auto vertexShader = compileShader(sceneShader, "vsMain", "vs_4_0");
+    const auto pixelShader = compileShader(sceneShader, "psMain", "ps_4_0");
+    check(device->CreateVertexShader(vertexShader->GetBufferPointer(), vertexShader->GetBufferSize(),
+          nullptr, vs.GetAddressOf()), "Create scene vertex shader");
+    check(device->CreatePixelShader(pixelShader->GetBufferPointer(), pixelShader->GetBufferSize(),
+          nullptr, ps.GetAddressOf()), "Create scene pixel shader");
+    constexpr D3D11_INPUT_ELEMENT_DESC descriptions[]{
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, position), D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, normal), D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, u), D3D11_INPUT_PER_VERTEX_DATA, 0}};
+    check(device->CreateInputLayout(descriptions, ARRAYSIZE(descriptions), vertexShader->GetBufferPointer(),
+          vertexShader->GetBufferSize(), layout.GetAddressOf()), "Create scene input layout");
+    sceneBuffer = constants(device, sizeof(SceneConstants));
+    objectBuffer = constants(device, sizeof(ObjectConstants));
+
+    D3D11_DEPTH_STENCIL_DESC depth{};
+    depth.DepthEnable = TRUE;
+    depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    depth.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+    check(device->CreateDepthStencilState(&depth, writeDepth.GetAddressOf()), "Create scene depth state");
+    depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    check(device->CreateDepthStencilState(&depth, readDepth.GetAddressOf()), "Create transparent depth state");
+    blend = makeAlphaBlend(device);
+
+    D3D11_RASTERIZER_DESC rasterDesc{};
+    rasterDesc.FillMode = D3D11_FILL_SOLID;
+    rasterDesc.CullMode = D3D11_CULL_BACK;
+    rasterDesc.DepthClipEnable = TRUE;
+    check(device->CreateRasterizerState(&rasterDesc, raster.GetAddressOf()), "Create scene raster state");
+    rasterDesc.FrontCounterClockwise = TRUE;
+    check(device->CreateRasterizerState(&rasterDesc, mirroredRaster.GetAddressOf()),
+          "Create mirrored scene raster state");
+
+    D3D11_SAMPLER_DESC filter{};
+    filter.Filter = D3D11_FILTER_ANISOTROPIC;
+    filter.AddressU = filter.AddressV = filter.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    filter.MaxAnisotropy = 8;
+    filter.MaxLOD = D3D11_FLOAT32_MAX;
+    check(device->CreateSamplerState(&filter, sampler.GetAddressOf()), "Create scene texture sampler");
+    constexpr unsigned char rgba[]{255, 255, 255, 255};
+    white.view = createTexture(device, surface.context(), 1, 1, rgba, false);
+    cube = uploadGeometry(box());
+    canvas = std::make_unique<Canvas2D>(surface);
+}
+
+void Renderer::Impl::buildJobs(const World& world) {
+    using namespace DirectX;
+    opaque.clear();
+    transparent.clear();
+    const auto viewDirection = forward(radians(world.camera.yaw), radians(world.camera.pitch));
+    for (const auto& [id, entity] : world.entities) {
+        if (!entity.visible || entity.color.a <= 0 || entity.size.x == 0 || entity.size.y == 0 ||
+            entity.size.z == 0) continue;
+        const Texture* overrideTexture = entity.texture.empty() ? nullptr : &texture(entity.texture);
+        const auto spin = rotation(entity.rotation);
+        const auto transform = XMMatrixScaling(entity.size.x, entity.size.y, entity.size.z) * spin *
+            XMMatrixTranslation(entity.position.x, entity.position.y, entity.position.z);
+        const auto normalTransform = XMMatrixScaling(1.0f / entity.size.x, 1.0f / entity.size.y,
+                                                     1.0f / entity.size.z) * spin;
+        ObjectConstants constants{};
+        XMStoreFloat4x4(&constants.world, transform);
+        XMStoreFloat4x4(&constants.normals, normalTransform);
+        const auto enqueue = [&](const Geometry& geometry) {
+            const auto* material = overrideTexture ? overrideTexture :
+                geometry.texture.view ? &geometry.texture : &white;
+            constants.color = {entity.color.r * geometry.color.r, entity.color.g * geometry.color.g,
+                               entity.color.b * geometry.color.b, entity.color.a * geometry.color.a};
+            XMFLOAT3 center;
+            XMStoreFloat3(&center, XMVector3TransformCoord(
+                XMVectorSet(geometry.center.x, geometry.center.y, geometry.center.z, 1), transform));
+            const Vec fromCamera = Vec{center.x, center.y, center.z} - world.camera.position;
+            auto& target = constants.color.a < 1 || material->transparent ? transparent : opaque;
+            target.push_back({&geometry, material, constants, fromCamera.dot(viewDirection),
+                              entity.size.x * entity.size.y * entity.size.z < 0});
+        };
+        if (entity.mesh.empty()) {
+            enqueue(cube);
+        } else {
+            for (const auto& primitive : mesh(entity.mesh)) enqueue(primitive);
+        }
+    }
+    std::stable_sort(transparent.begin(), transparent.end(),
+                     [](const Job& a, const Job& b) { return a.sortDepth > b.sortDepth; });
+}
+
+void Renderer::Impl::drawJobs(const std::vector<Job>& jobs) {
+    auto* ctx = surface.context();
+    constexpr UINT stride = sizeof(Vertex), offset = 0;
+    const Geometry* last = nullptr;
+    for (const auto& job : jobs) {
+        if (job.geometry != last) {
+            ctx->IASetVertexBuffers(0, 1, job.geometry->vertices.GetAddressOf(), &stride, &offset);
+            ctx->IASetIndexBuffer(job.geometry->indices.Get(), DXGI_FORMAT_R32_UINT, 0);
+            last = job.geometry;
+        }
+        ctx->UpdateSubresource(objectBuffer.Get(), 0, nullptr, &job.object, 0, 0);
+        ctx->PSSetShaderResources(0, 1, job.texture->view.GetAddressOf());
+        ctx->RSSetState(job.mirrored ? mirroredRaster.Get() : raster.Get());
+        ctx->DrawIndexed(job.geometry->indexCount, 0, 0);
+    }
+}
+
+Renderer::Renderer() = default;
+Renderer::~Renderer() = default;
+
+void Renderer::open(const Path& root, const std::string& title, int width, int height, bool offscreen) {
+    p.reset();
+    auto next = std::make_unique<Impl>();
+    next->root = std::filesystem::canonical(root);
+    next->offscreen = offscreen;
+    std::string error;
+    if (!next->surface.initialize(title, width, height, offscreen, error)) throw std::runtime_error(error);
+    next->setup();
+    p = std::move(next);
+}
+
+bool Renderer::poll(Input& input) {
+    if (!p) return false;
+    auto& surface = p->surface;
+    if (!p->offscreen && !surface.pollEvents()) return false;
+    surface.setRelativeMouse(surface.focused());
+    const auto delta = surface.takeMouseDelta();
+    input.dx += static_cast<float>(delta.x);
+    input.dy += static_cast<float>(delta.y);
+    input.width = static_cast<int>(surface.width());
+    input.height = static_cast<int>(surface.height());
+    auto previous = std::move(input.down);
+    input.down.clear();
+    const auto update = [&](const std::string& name, unsigned code) {
+        const bool held = surface.key(code);
+        const bool tapped = surface.takePress(code);
+        const bool wasHeld = previous.contains(name);
+        if (held) input.down.insert(name);
+        if (tapped || (held && !wasHeld)) input.pressed.insert(name);
+        if (!held && (wasHeld || tapped)) input.released.insert(name);
+    };
+    for (unsigned code = 'A'; code <= 'Z'; ++code) {
+        update(std::string(1, static_cast<char>(code - 'A' + 'a')), code);
+    }
+    for (unsigned code = '0'; code <= '9'; ++code) update(std::string(1, static_cast<char>(code)), code);
+    for (const auto& key : keys) update(key.name, key.code);
+    return true;
+}
+
+void Renderer::draw(const World& world, const std::vector<Draw>& ui) {
+    if (!p) throw std::runtime_error("Renderer has not been opened");
+    auto& surface = p->surface;
+    auto* ctx = surface.context();
+    const float clear[]{world.background.r, world.background.g, world.background.b, world.background.a};
+    surface.beginFrame(clear);
+
+    const auto scene = makeScene(world, static_cast<float>(surface.width()) / surface.height());
+    p->buildJobs(world);
+    ctx->UpdateSubresource(p->sceneBuffer.Get(), 0, nullptr, &scene, 0, 0);
+    ID3D11Buffer* buffers[]{p->sceneBuffer.Get(), p->objectBuffer.Get()};
+    ctx->VSSetConstantBuffers(0, ARRAYSIZE(buffers), buffers);
+    ctx->PSSetConstantBuffers(0, ARRAYSIZE(buffers), buffers);
+    ctx->IASetInputLayout(p->layout.Get());
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(p->vs.Get(), nullptr, 0);
+    ctx->PSSetShader(p->ps.Get(), nullptr, 0);
+    ctx->PSSetSamplers(0, 1, p->sampler.GetAddressOf());
+    ctx->OMSetDepthStencilState(p->writeDepth.Get(), 0);
+    ctx->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+    p->drawJobs(p->opaque);
+    if (!p->transparent.empty()) {
+        ctx->OMSetDepthStencilState(p->readDepth.Get(), 0);
+        ctx->OMSetBlendState(p->blend.Get(), nullptr, 0xffffffffu);
+        p->drawJobs(p->transparent);
+    }
+    p->canvas->begin();
+    for (const auto& draw : ui) {
+        auto* image = draw.kind == Draw::Image ? p->texture(draw.text).view.Get() : nullptr;
+        p->canvas->draw(draw, image);
+    }
+    p->canvas->end();
+    surface.present();
+}
+
+bool Renderer::captureBmp(const Path& file) const {
+    return p && p->surface.captureBmp(file);
+}
+
+}

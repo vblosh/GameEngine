@@ -1,0 +1,7 @@
+{
+  "name": "Relay Arena",
+  "width": 1280,
+  "height": 720,
+  "scene": "relay.scene.json",
+  "script": "arena.lua"
+}

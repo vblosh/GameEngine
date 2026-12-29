@@ -1,0 +1,7 @@
+{
+  "name": "Courtyard Sandbox",
+  "width": 1280,
+  "height": 720,
+  "scene": "courtyard.scene.json",
+  "script": "sandbox.lua"
+}
