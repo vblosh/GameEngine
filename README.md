@@ -90,4 +90,6 @@ Run `python tools/package.py` after testing the Release build to create the sour
 
 The C++20 host owns scene loading, the fixed-step simulation, skeletal playback, audio and rendering. Lua owns game rules and AI. Use static or skinned glTF 2.0 or GLB triangle meshes with base-color textures, PNG or JPEG images and PCM WAV sound effects. Entity size scales imported geometry. The renderer uses directional fill and up to 32 point lights. It does not implement full PBR materials or compressed mesh extensions. Collision uses swept, axis-aligned boxes including for imported meshes. Navigation uses authored waypoint edges. Games can opt into the [Lua networking API](docs/Lua.md#lan-networking). This distribution contains the editor, player and example games.
 
-See [source and distribution notices](THIRD_PARTY.md).
+## License
+
+StandaloneEngine is available under the [MIT License](LICENSE). Keep the license and [third-party notices](THIRD_PARTY.md) with redistributed copies.

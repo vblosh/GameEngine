@@ -7,7 +7,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ("CMakeLists.txt", ".gitignore", "README.md", "THIRD_PARTY.md",
+SOURCE = ("CMakeLists.txt", ".gitignore", "README.md", "LICENSE", "THIRD_PARTY.md",
           "docs", "games", "include", "src", "tests", "thirdparty", "tools")
 
 

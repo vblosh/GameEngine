@@ -59,7 +59,7 @@ See the [Lua API](Lua.md#skeletal-animation) for the full interface.
 
 The loader rejects duplicate clip names. Unnamed clips receive `animation_0`, `animation_1` and so on using the original zero-based index, with underscores appended to avoid collisions. Keep external buffers and images inside the game directory. Winding follows the skeleton's bind pose, so avoid flipping a joint's scale sign during playback.
 
-The engine reads glTF 2.0 and GLB directly. Native Unreal packages, vertex-frame animation, runtime retargeting, root-motion extraction, inverse kinematics and ragdolls are outside this player’s animation support.
+The engine reads glTF 2.0 and GLB directly. Vertex-frame animation, runtime retargeting, root-motion extraction, inverse kinematics and ragdolls are outside this player’s animation support.
 
 ## Reproduce the sample
 

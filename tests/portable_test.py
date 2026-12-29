@@ -68,6 +68,9 @@ with tempfile.TemporaryDirectory(prefix="GameEngine portable ") as folder:
     install = root / "player"
     subprocess.run(["cmake", "--install", build, "--config", sys.argv[2], "--prefix", install],
                    check=True, stdout=subprocess.DEVNULL)
+    source = Path(__file__).resolve().parents[1]
+    for notice in ("LICENSE", "THIRD_PARTY.md"):
+        assert (install / notice).read_bytes() == (source / notice).read_bytes()
     exe = install / "GameEngine.exe"
     initial = hashlib.sha256(exe.read_bytes()).digest()
 

@@ -1,6 +1,6 @@
 # Arena soldier
 
-`games/Arena/models/soldier.glb` contains the original Arena character, armor, helmet, carbine prop, and motion clips. The Python generation sources in this directory define the geometry, material colors, rig, and animation curves. The GLB uses no external models, animation packs, textures, or Unreal Tournament files.
+`games/Arena/models/soldier.glb` contains the original Arena character, armor, helmet, carbine prop, and motion clips. The Python generation sources in this directory define the geometry, material colors, rig, and animation curves. The GLB uses no external models, animation packs or textures.
 
 From the engine directory, rebuild the model and run the asset checks with Python 3.10 or later.
 

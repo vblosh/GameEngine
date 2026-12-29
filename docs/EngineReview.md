@@ -45,7 +45,7 @@ The comparison focuses on what a developer would gain or need to build. It uses 
 | [Stride](https://www.stride3d.net/features/) | C# with visual scene, UI and material tools | Prefabs, shader and script hot reload, light probes, particles and automatically updated navigation meshes | A C# team building detailed 3D scenes with reusable assets. |
 | [Panda3D](https://www.panda3d.org/features/) | Python or C++ with a programmable rendering pipeline and command-line asset tools | Bullet physics integration, flexible graphics APIs and the PStats network profiler | A team that prefers to build its own workflow and needs low-level rendering or profiling access. |
 
-StandaloneEngine’s [third-party notices](../THIRD_PARTY.md) describe dependencies and adapted code. I found no project-wide license at the reviewed revision. Clarify redistribution terms before presenting the engine itself as open source.
+StandaloneEngine uses the [MIT License](../LICENSE). The [third-party notices](../THIRD_PARTY.md) cover Lua and JSON for Modern C++.
 
 ## Recommended development priorities
 

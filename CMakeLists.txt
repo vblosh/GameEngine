@@ -72,7 +72,7 @@ endif()
 
 install(TARGETS GameEngine RUNTIME DESTINATION .)
 install(DIRECTORY games/ DESTINATION games)
-install(FILES README.md THIRD_PARTY.md DESTINATION .)
+install(FILES README.md LICENSE THIRD_PARTY.md DESTINATION .)
 install(DIRECTORY docs/ DESTINATION docs)
 install(FILES thirdparty/nlohmann/LICENSE.MIT DESTINATION licenses)
 install(FILES thirdparty/lua-5.4.8/src/lua.h DESTINATION licenses)
